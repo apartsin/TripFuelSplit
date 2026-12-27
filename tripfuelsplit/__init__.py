@@ -4,4 +4,4 @@ from .pieces import make_pieces
 from .demo import make_demo
 
 __all__ = ["TripFuelSplit", "make_pieces", "make_demo"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

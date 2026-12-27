@@ -5,7 +5,7 @@ import os
 
 import pandas as pd
 
-from .demo import CAR, DRIVING, ROAD, make_demo
+from .demo import CAR, DRIVING, ROAD, WAIT, make_demo
 from .model import TripFuelSplit
 
 
@@ -33,7 +33,7 @@ def main(argv=None):
     r.add_argument("data"), r.add_argument("--config", required=True), r.add_argument("--out", default="tripfuelsplit_out")
     a = p.parse_args(argv)
     if a.cmd == "demo":
-        report(make_demo()[0], dict(road=ROAD, driving=DRIVING, car_facts=CAR, place="place"), a.out)
+        report(make_demo(waiting=True)[0], dict(road=ROAD, driving=DRIVING + [WAIT], car_facts=CAR, waiting=[WAIT], place="place"), a.out)
     else:
         with open(a.config, encoding="utf8") as f:
             report(pd.read_csv(a.data), json.load(f), a.out)

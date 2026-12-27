@@ -32,6 +32,8 @@ class TripFuelSplit:
     car_facts: columns about the car (engine size, weight). They shape the expected fuel, not the expected driving:
                otherwise a car's facts work like its name tag, and its driver's habits are learned as normal driving.
     by_car:    driving columns that do depend on the car itself, such as engine turns per km; these also use car_facts.
+    waiting:   driving columns that measure standing with the engine running, such as wait_minutes. Their litres are then also
+               shown apart from driving while moving. More waiting than usual can be a red light, a jam or a parked car: the tool cannot tell.
     place:   optional column naming the stretch of road (with direction). With it, the model also learns what the
              fleet's other cars usually burn and do there, each compared with its own usual level.
     model:   "trees" (default) or "catboost".
@@ -40,18 +42,20 @@ class TripFuelSplit:
     predicted by the model trained on the others. A car that was not in the training data gets the mean of all models.
     """
 
-    def __init__(self, road, driving, car_facts=(), by_car=(), place=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0):
+    def __init__(self, road, driving, car_facts=(), by_car=(), waiting=(), place=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0):
         if model not in ("trees", "catboost"):
             raise ValueError("model must be 'trees' or 'catboost'")
         self.road, self.driving, self.place = list(road), list(driving), place
         self.trip, self.car, self.km, self.litres = trip, car, km, litres
         self.model, self.folds, self.seed = model, int(folds), seed
-        self.car_facts, self.by_car = list(car_facts), list(by_car)
+        self.car_facts, self.by_car, self.waiting = list(car_facts), list(by_car), list(waiting)
         named = self.road + self.car_facts + self.driving
         if len(set(named)) < len(named):
             raise ValueError(f"listed in two places, for example as both road and driving: {sorted({c for c in named if named.count(c) > 1})}")
         if set(self.by_car) - set(self.driving):
             raise ValueError("by_car may only name driving columns")
+        if set(self.waiting) - set(self.driving):
+            raise ValueError("waiting may only name driving columns")
         if not self.driving:
             raise ValueError("give at least one driving column")
 
@@ -172,6 +176,7 @@ class TripFuelSplit:
         t, X, raw = self._trips(d, P)
         w, y = t.km.to_numpy(), np.log(t.litres / t.expected).to_numpy()
         self.centre_ = np.average(X, axis=0, weights=w)
+        self.const_ = float(np.average(y, weights=w))              # fixed correction: a trip driven as usual leaves nothing on average
         self.cost_ = pd.Series(self._fit_b(y, X, w, t.car), index=self.driving)
         self.train_ = dict(trips=t, X=X, raw=raw, usual=self._average(d) if self.place else None)
         return self
@@ -188,9 +193,11 @@ class TripFuelSplit:
         return np.bincount(ti, out * d[self.km].to_numpy(float))
 
     def explain(self, data=None):
-        """One row per trip: litres = expected + driving + unexplained, and the driving part split by measure."""
+        """One row per trip: litres = expected + driving + unexplained, and the driving part split by measure.
+        With `waiting` columns named: driving = waiting + moving."""
         self._ready()
         t, X = (self.train_["trips"], self.train_["X"]) if data is None else self._trips(*(lambda d: (d, self._expect(d)))(self._read(data)))[:2]
+        t = t.assign(expected=t.expected * np.exp(getattr(self, "const_", 0.0)))
         part = (X - self.centre_) * self.cost_.to_numpy()
         s = part.sum(1)
         drive = t.expected.to_numpy() * np.expm1(s)
@@ -198,6 +205,9 @@ class TripFuelSplit:
         out = t.assign(driving=drive, unexplained=t.litres - t.expected - drive)
         for j, c in enumerate(self.driving):
             out[f"driving_{c}"] = part[:, j] * rate
+        if getattr(self, "waiting", None):
+            out["waiting"] = out[[f"driving_{c}" for c in self.waiting]].sum(axis=1)
+            out["moving"] = out.driving - out.waiting
         return out
 
     def check(self, repeats=500):
@@ -240,17 +250,17 @@ class TripFuelSplit:
     def habits(self, data=None, by=None, repeats=300, min_trips=10):
         """Fuel cost of how each car (or driver) is usually driven, in percent of the expected fuel, with a 95% range over trips.
         by: optional Series or dict from trip to driver; without it the rows are cars."""
-        e = self.explain(data)
+        e, more = self.explain(data), [f"driving_{c}" for c in self.driving] + (["waiting", "moving"] if getattr(self, "waiting", None) else [])
         who = e.trip.map(by) if by is not None else e.car
         r, rows = np.random.default_rng(self.seed), []
         for k, g in e.groupby(who):
             if len(g) < min_trips:
                 continue
-            v, x = g[["driving"] + [f"driving_{c}" for c in self.driving]].to_numpy(), g.expected.to_numpy()
+            v, x = g[["driving"] + more].to_numpy(), g.expected.to_numpy()
             i = r.integers(0, len(g), (repeats, len(g)))
             b = 100 * v[:, 0][i].sum(1) / x[i].sum(1)
             rows.append([k, len(g), g.km.sum(), *(100 * v.sum(0) / x.sum())[:1], *np.percentile(b, [2.5, 97.5]), *(100 * v.sum(0) / x.sum())[1:]])
-        cols = ["who", "trips", "km", "driving_percent", "low", "high"] + [f"{c}_percent" for c in self.driving]
+        cols = ["who", "trips", "km", "driving_percent", "low", "high"] + [f"{c.removeprefix('driving_')}_percent" for c in more]
         return pd.DataFrame(rows, columns=cols).sort_values("driving_percent", ascending=False).reset_index(drop=True)
 
     def outliers(self, data=None, trip_limit=3.5, car_limit=2.5, min_percent=10, min_trips=10):

@@ -6,7 +6,7 @@ import pytest
 
 from tripfuelsplit import TripFuelSplit, make_demo, make_pieces
 from tripfuelsplit.cli import main
-from tripfuelsplit.demo import CAR, COST, DRIVING, ROAD
+from tripfuelsplit.demo import CAR, COST, DRIVING, ROAD, WAIT
 
 
 @pytest.fixture(scope="module")
@@ -120,6 +120,43 @@ def test_missing_facts_are_reported(fleet):
     d = fleet[0].copy()
     d.loc[d.car == "car03", "engine_litres"] = np.nan
     assert fleet[2].missing_facts(d).to_dict() == {"car03": "engine_litres"}
+
+
+@pytest.fixture(scope="module")
+def waiting_fleet():
+    d, truth = make_demo(cars=40, trips=24, pieces=12, places=200, seed=1, waiting=True)
+    return d, truth, TripFuelSplit(ROAD, DRIVING + [WAIT], CAR, waiting=[WAIT], place="place").fit(d)
+
+
+def test_waiting_and_moving_match_truth(waiting_fleet):
+    _, truth, m = waiting_fleet
+    e = m.explain().set_index("trip")
+    t = truth.loc[e.index]
+    assert np.allclose(e.waiting + e.moving, e.driving) and np.allclose(t.waiting + t.moving, t.driving)
+    for c, other in (("waiting", "moving"), ("moving", "waiting")):
+        assert np.corrcoef(e[c] / e.litres, t[c] / t.litres)[0, 1] > 0.9
+        assert 0.85 < np.polyfit(t[c] / t.litres, e[c] / e.litres, 1)[0] < 1.1          # right size, not only right order
+        assert abs(np.corrcoef(e[c] / e.litres, t[other] / t.litres)[0, 1]) < 0.3
+    h = m.habits()
+    assert np.allclose(h.waiting_percent + h.moving_percent, h.driving_percent)
+
+
+def test_waiting_must_be_a_driving_column():
+    with pytest.raises(ValueError, match="waiting"):
+        TripFuelSplit(ROAD, DRIVING, CAR, waiting=["wait_minutes"])
+
+
+def test_nothing_is_left_on_average(fleet, waiting_fleet):
+    """A trip driven as usual should not show a lasting offset as unexplained fuel."""
+    e = waiting_fleet[2].explain()
+    assert abs(np.average(np.log(e.litres / (e.expected + e.driving)), weights=e.km)) < 0.002
+
+
+def test_pieces_count_waiting():
+    speed = np.r_[np.full(100, 36.0), np.zeros(60), np.full(101, 36.0)]
+    x = make_pieces(pd.DataFrame({"trip": 1, "car": "a", "time": np.arange(len(speed)), "speed": speed, "litres_per_hour": 1.0, "rpm": 800}), metres=5000)
+    assert np.isclose(x.wait_minutes[0] * x.km[0], 1, atol=0.02) and np.isclose(x.revs_waiting[0] * x.km[0], 800, atol=15)
+    assert np.allclose(x.revs_moving + x.revs_waiting, x.revs)
 
 
 def test_pieces_from_raw_records():

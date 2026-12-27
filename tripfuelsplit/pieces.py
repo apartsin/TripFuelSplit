@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-DRIVING = ["power", "braking", "launch", "speed_sq", "coast", "cruise"]
+DRIVING = ["power", "braking", "launch", "speed_sq", "coast", "cruise", "wait_minutes"]
 
 
 def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
@@ -18,7 +18,9 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
       speed_sq  mean of speed squared
       coast     share of time slowing gently
       cruise    share of time at a steady speed above 20 km/h
-      revs      engine turns per km, only when rpm is given
+      wait_minutes  minutes per km below 5 km/h with the engine running; name it in `waiting`
+      revs      engine turns per km, only when rpm is given; revs_moving and revs_waiting are its two parts.
+                Use either revs, or revs_moving with revs_waiting (then leave out wait_minutes)
     `place` is the map square (default: as long as a piece) and the direction of travel, only when lat and lon are given.
     """
     need = {"trip", "car", "time", "speed", "litres_per_hour"}
@@ -41,9 +43,11 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
         "trip": d.trip, "piece": piece, "km": km, "seconds": dt, "litres": d.litres_per_hour * dt / 3600,
         "power": kj, "braking": v * (-accel).clip(lower=0) * dt, "launch": v * accel.clip(lower=0) * dt * (d.speed < 30),
         "speed_sq": v ** 2 * km, "coast": dt * (moving & (accel < -0.1) & (accel > -0.8)),
-        "cruise": dt * ((d.speed > 20) & (accel.abs() < 0.15))})
+        "cruise": dt * ((d.speed > 20) & (accel.abs() < 0.15)), "wait_minutes": dt * ~moving / 60})
     if "rpm" in d:
         part["revs"] = d.rpm * dt / 60
+        part["wait_minutes"] = part.wait_minutes.where(d.rpm > 0, 0.0)          # engine off is not waiting with the engine running
+        part["revs_moving"], part["revs_waiting"] = part.revs.where(moving, 0.0), part.revs.where(~moving, 0.0)
     key = ["trip", "piece"]
     out = part.groupby(key, sort=False).sum(min_count=1)
     keep = [c for c in d.columns if c not in need | {"lat", "lon", "rpm"} and pd.api.types.is_numeric_dtype(d[c])]
@@ -61,7 +65,7 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
         out["place"] = (np.floor(mid.lat / size).astype(int).astype(str) + "_" + np.floor(mid.lon * shrink / size).astype(int).astype(str)
                         + "_" + way.map({0: "N", 1: "E", 2: "S", 3: "W"}))
     out = out[(out.km > 0.05) & (out.litres > 0)].copy()
-    for c in ["power", "braking", "launch", "speed_sq"] + (["revs"] if "revs" in out else []):
+    for c in ["power", "braking", "launch", "speed_sq", "wait_minutes"] + (["revs", "revs_moving", "revs_waiting"] if "revs" in out else []):
         out[c] /= out.km
     for c in ["coast", "cruise"]:
         out[c] /= out.seconds

@@ -6,6 +6,7 @@ TripFuelSplit splits the fuel of every trip into three parts, with models traine
 
 - **What the trip needed** (Model A): the fuel to expect from the road, the traffic, the weather and the car. Model A also learns how people usually drive on such a road.
 - **How it was driven** (Model B): the extra or saved fuel from driving differently from the usual on that road.
+  If you name a waiting column, this part is shown in two: **waiting** longer than usual at that place, and **driving while moving**.
 - **What is left**: fuel that neither model explains. Large and repeated leftovers are listed for a human to look at.
 
 Every car is judged by a model that never saw that car.
@@ -42,12 +43,13 @@ No table yet? `make_pieces` builds one from second-by-second records (trip, car,
 from tripfuelsplit import TripFuelSplit
 
 m = TripFuelSplit(road=["slope", "speed_limit", "temperature"],
-              driving=["power", "braking", "cruise"],
+              driving=["power", "braking", "cruise", "wait_minutes"],
+              waiting=["wait_minutes"],
               car_facts=["engine_litres", "weight"],
               place="place").fit(pieces)
 
 m.check()        # how much is explained on unseen cars, next to simpler methods
-m.explain()      # one row per trip: expected + driving + unexplained litres
+m.explain()      # one row per trip: expected + driving + unexplained litres; driving = waiting + moving
 m.habits()       # usual driving cost of each car or driver, with a range
 m.outliers()     # trips and cars for review
 m.explain(new)   # the same for new trips
@@ -73,6 +75,7 @@ tripfuelsplit report pieces.csv --config config.json --out results
 - **Car facts shape expected fuel, not expected driving.** Otherwise a car's facts work like its name tag, and its driver's habits are learned as normal. Name a measure in `by_car` only if it depends on the car itself, such as engine turns per km.
 - **Engine turns per km are partly the gearbox.** They explain a lot of fuel within one car, but they can blame a driver for the car's gearing when cars are compared.
 - **"Driving" means how the trip was driven, not why.** Load, wind or a trailer that you did not record can look like driving or end up in the leftover.
+- **Waiting is not always the driver's choice.** A red light, a jam and a parked car with the engine running look the same here. On a very short trip with one long stop the waiting part can come out too large.
 - **`outliers()` gives suggestions, not confirmed faults.** A car is listed only if it stands out in both halves of its trips.
 - **`missing_facts()`** lists cars whose facts were never recorded; their split is less certain.
 - Open saved models only if you made them yourself.
