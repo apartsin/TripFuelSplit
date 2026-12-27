@@ -292,6 +292,12 @@ class TripFuelSplit:
         by = lambda f: f.reindex(f.score.abs().sort_values(ascending=False).index).reset_index(drop=True)
         return by(trips), by(c)
 
+    def report(self, path, title="Fleet fuel report", data=None, check=None):
+        """Write a one-page HTML summary for a fleet manager. data: optional new trips; the trust line always comes from the training fleet."""
+        from .report import write_report
+        self._ready()
+        return write_report(self, path, title, data, check)
+
     def missing_facts(self, data):
         """Cars for which a road column or a car fact was never recorded: their split is less certain."""
         d = self._read(data)

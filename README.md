@@ -53,14 +53,22 @@ m.explain()      # one row per trip: expected + driving + unexplained litres; dr
 m.habits()       # usual driving cost of each car or driver, with a range
 m.outliers()     # trips and cars for review
 m.explain(new)   # the same for new trips
+m.report("report.html")   # one page for a fleet manager
 m.save("fleet.pkl")
 ```
 
 Or from the command line, with the same names in a JSON file:
 
 ```
-tripfuelsplit report pieces.csv --config config.json --out results
+tripfuelsplit report pieces.csv --config config.json --out results --title "Our fleet, May"
 ```
+
+This writes all tables and `report.html`, one page to read, print or save as PDF. It shows
+
+- why the thirstiest tenth of trips used more fuel than usual for their car, and which trips these were;
+- which cars are usually driven in a costly way, with a range;
+- which cars and trips a person should look at;
+- whether to trust the split. If the simple average does as well on your data, the page says not to act on it.
 
 `TripFuelSplit(..., model="catboost")` uses CatBoost in place of the built-in trees; install it with `pip install catboost`.
 

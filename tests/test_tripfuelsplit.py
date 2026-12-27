@@ -6,6 +6,7 @@ import pytest
 
 from tripfuelsplit import TripFuelSplit, make_demo, make_pieces
 from tripfuelsplit.cli import main
+from tripfuelsplit.report import why_thirsty
 from tripfuelsplit.demo import CAR, COST, DRIVING, ROAD, WAIT
 
 
@@ -169,10 +170,47 @@ def test_pieces_from_raw_records():
     assert np.allclose(x.power, (10 * 0.132 + 0.000302 * 1000) * 100 * 1.5)
 
 
+def read(path):
+    with open(path, encoding="utf8") as f:
+        return f.read()
+
+
+def test_report_page(fleet, waiting_fleet, tmp_path):
+    for m, parts in ((fleet[-1], ["needed", "driving", "unexplained"]), (waiting_fleet[-1], ["needed", "moving", "waiting", "unexplained"])):
+        t, top, shares = why_thirsty(m.explain())
+        assert list(shares) == parts and np.isclose(sum(shares.values()), 100)
+        assert np.allclose(t[parts].sum(axis=1), t.extra) and 0.08 < top.mean() < 0.12
+        page = read(m.report(tmp_path / "r.html", title="A <b> & Co"))
+        assert "A &lt;b&gt; &amp; Co" in page and "nan" not in page and "Do not act" not in page and "http" not in page
+        assert ("Waiting longer than usual" in page) == ("waiting" in parts)
+
+
+def test_report_shares_match_truth(waiting_fleet):
+    """The shares of the thirstiest trips agree with the planted ones, on the same trips."""
+    _, truth, m = waiting_fleet
+    e = m.explain()
+    t = truth.loc[e.trip].reset_index()
+    known = e[["trip", "car", "km", "litres"]].assign(expected=t.need, driving=t.driving, waiting=t.waiting, moving=t.moving)
+    found, true = why_thirsty(e)[2], why_thirsty(known)[2]
+    assert all(abs(found[k] - true[k]) < 6 for k in found), (found, true)
+
+
+def test_report_warns_when_the_split_is_no_better(fleet, tmp_path):
+    c = fleet[-1].check(20)
+    c.loc["average of the same road (simple rival)", "all_trips"] = 99
+    assert "Do not act on this page" in read(fleet[-1].report(tmp_path / "r.html", check=c))
+
+
+def test_report_for_few_new_trips(waiting_fleet, tmp_path):
+    d, _, m = waiting_fleet
+    page = read(m.report(tmp_path / "r.html", data=d[d.trip < 3]))
+    assert "3 trips by 1 car," in page and "nan" not in page and "No car has the 10 trips" in page
+
+
 def test_command_line(tmp_path):
     d, _ = make_demo(cars=20, trips=8, pieces=8, places=80)
     d.to_csv(tmp_path / "pieces.csv", index=False)
     (tmp_path / "c.json").write_text(json.dumps(dict(road=ROAD, driving=DRIVING, car_facts=CAR, place="place")))
     main(["report", str(tmp_path / "pieces.csv"), "--config", str(tmp_path / "c.json"), "--out", str(tmp_path / "out")])
-    assert {p.name for p in (tmp_path / "out").iterdir()} == {"trips.csv", "habits.csv", "review_trips.csv", "review_cars.csv", "check.csv", "missing_facts.csv", "model.pkl"}
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {"trips.csv", "habits.csv", "review_trips.csv", "review_cars.csv", "check.csv", "missing_facts.csv", "model.pkl", "report.html"}
     assert len(pd.read_csv(tmp_path / "out" / "trips.csv")) == 160
