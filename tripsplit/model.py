@@ -286,8 +286,7 @@ class TripSplit:
         """Cars for which a road column or a car fact was never recorded: their split is less certain."""
         d = self._read(data)
         m = d[self.road + self.car_facts].isna().groupby(d[self.car]).all()
-        m = m[m.any(axis=1)]
-        return m.apply(lambda r: ", ".join(r.index[r]), axis=1).rename("never_recorded")
+        return pd.Series({c: ", ".join(m.columns[r]) for c, r in zip(m.index, m.to_numpy(bool)) if r.any()}, name="never_recorded", dtype=object)
 
     def save(self, path):
         self._ready()

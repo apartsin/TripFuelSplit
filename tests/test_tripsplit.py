@@ -1,8 +1,11 @@
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from tripsplit import TripSplit, make_demo, make_pieces
+from tripsplit.cli import main
 from tripsplit.demo import CAR, COST, DRIVING, ROAD
 
 
@@ -113,6 +116,7 @@ def test_bad_tables_are_refused():
 
 
 def test_missing_facts_are_reported(fleet):
+    assert fleet[2].missing_facts(fleet[0]).empty
     d = fleet[0].copy()
     d.loc[d.car == "car03", "engine_litres"] = np.nan
     assert fleet[2].missing_facts(d).to_dict() == {"car03": "engine_litres"}
@@ -126,3 +130,12 @@ def test_pieces_from_raw_records():
     assert np.allclose(x.braking, 0) and np.allclose(x.launch, 0) and np.allclose(x.speed_sq, 100)
     assert (x.cruise > 0.97).all() and np.allclose(x.revs, 2500) and x.place.str.endswith("N").all() and (x.temperature == 5).all()
     assert np.allclose(x.power, (10 * 0.132 + 0.000302 * 1000) * 100 * 1.5)
+
+
+def test_command_line(tmp_path):
+    d, _ = make_demo(cars=20, trips=8, pieces=8, places=80)
+    d.to_csv(tmp_path / "pieces.csv", index=False)
+    (tmp_path / "c.json").write_text(json.dumps(dict(road=ROAD, driving=DRIVING, car_facts=CAR, place="place")))
+    main(["report", str(tmp_path / "pieces.csv"), "--config", str(tmp_path / "c.json"), "--out", str(tmp_path / "out")])
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {"trips.csv", "habits.csv", "review_trips.csv", "review_cars.csv", "check.csv", "missing_facts.csv", "model.pkl"}
+    assert len(pd.read_csv(tmp_path / "out" / "trips.csv")) == 160
