@@ -4,9 +4,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tripsplit import TripSplit, make_demo, make_pieces
-from tripsplit.cli import main
-from tripsplit.demo import CAR, COST, DRIVING, ROAD
+from tripfuelsplit import TripFuelSplit, make_demo, make_pieces
+from tripfuelsplit.cli import main
+from tripfuelsplit.demo import CAR, COST, DRIVING, ROAD
 
 
 @pytest.fixture(scope="module")
@@ -15,7 +15,7 @@ def fleet():
     d.loc[d.car == "car05", "litres"] *= 1.35                       # a car that burns 35% more
     bad = d.trip.isin(d[d.car == "car07"].trip.unique()[:1])
     d.loc[bad, "litres"] *= 1.6                                     # one strange trip
-    return d, truth, TripSplit(ROAD, DRIVING, CAR, place="place").fit(d)
+    return d, truth, TripFuelSplit(ROAD, DRIVING, CAR, place="place").fit(d)
 
 
 def test_parts_add_up(fleet):
@@ -44,7 +44,7 @@ def test_driving_litres_match_truth(fleet):
 def test_car_facts_do_not_hide_habits(fleet):
     """Car facts used for expected driving work like a name tag and hide the habits of the car's driver."""
     d, truth, m = fleet
-    name_tag = TripSplit(ROAD, DRIVING, CAR, by_car=DRIVING, place="place").fit(d)
+    name_tag = TripFuelSplit(ROAD, DRIVING, CAR, by_car=DRIVING, place="place").fit(d)
     real = (truth.driving / truth.need).groupby(truth.car).mean()
     like = lambda k: np.corrcoef((lambda e: (e.driving / e.expected).groupby(e.car).mean())(k.explain())[real.index], real)[0, 1]
     assert like(m) > like(name_tag) + 0.05
@@ -84,7 +84,7 @@ def test_new_trips_save_and_load(fleet, tmp_path):
     new, _ = make_demo(cars=3, trips=3, pieces=12, places=200, seed=1)
     new["car"] = "new_" + new.car
     m.save(tmp_path / "m.pkl")
-    a, b = m.explain(new), TripSplit.load(tmp_path / "m.pkl").explain(new)
+    a, b = m.explain(new), TripFuelSplit.load(tmp_path / "m.pkl").explain(new)
     pd.testing.assert_frame_equal(a, b)
     old = d[d.trip < 5]
     x, y = m.explain(old).set_index("trip"), m.explain().set_index("trip").loc[range(5)]
@@ -94,7 +94,7 @@ def test_new_trips_save_and_load(fleet, tmp_path):
 def test_order_of_rows_does_not_matter():
     d, _ = make_demo(cars=10, trips=6, pieces=8, places=80)
     kw = dict(road=ROAD, driving=DRIVING, car_facts=CAR, place="place")
-    m = TripSplit(**kw)
+    m = TripFuelSplit(**kw)
     with pytest.warns(UserWarning):
         m.fit(d)
     e1 = m.explain(d).set_index("trip").sort_index()
@@ -104,7 +104,7 @@ def test_order_of_rows_does_not_matter():
 
 def test_bad_tables_are_refused():
     d, _ = make_demo(cars=10, trips=2, pieces=4)
-    m = TripSplit(ROAD, DRIVING, CAR)
+    m = TripFuelSplit(ROAD, DRIVING, CAR)
     for change, word in ((lambda x: x.drop(columns="power"), "missing"), (lambda x: x.assign(power=np.nan), "gaps"),
                          (lambda x: x.assign(litres=0), "above 0"), (lambda x: x.assign(trip=0), "shared"), (lambda x: x[x.car < "car05"], "cars")):
         with pytest.raises(ValueError, match=word):
@@ -112,7 +112,7 @@ def test_bad_tables_are_refused():
     with pytest.raises(RuntimeError):
         m.explain()
     with pytest.raises(ValueError, match="both"):
-        TripSplit(["power"], ["power"])
+        TripFuelSplit(["power"], ["power"])
 
 
 def test_missing_facts_are_reported(fleet):

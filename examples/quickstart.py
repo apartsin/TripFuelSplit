@@ -1,8 +1,8 @@
 """Train on a made-up fleet and print the results. Replace make_demo() with your own table."""
-from tripsplit import TripSplit, make_demo
+from tripfuelsplit import TripFuelSplit, make_demo
 
 pieces, _ = make_demo()
-model = TripSplit(road=["slope", "speed_limit", "temperature"], driving=["power", "braking", "cruise"],
+model = TripFuelSplit(road=["slope", "speed_limit", "temperature"], driving=["power", "braking", "cruise"],
                   car_facts=["engine_litres", "weight"], place="place")
 model.fit(pieces)
 print(model.check(), "\n")

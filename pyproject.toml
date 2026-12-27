@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tripsplit"
+name = "tripfuelsplit"
 version = "0.1.0"
 description = "Split each trip's fuel into what the trip needed, how it was driven, and what is left, with models trained on your own fleet"
 readme = "README.md"
@@ -17,7 +17,7 @@ catboost = ["catboost>=1.2"]
 test = ["pytest"]
 
 [project.scripts]
-tripsplit = "tripsplit.cli:main"
+tripfuelsplit = "tripfuelsplit.cli:main"
 
 [tool.setuptools]
-packages = ["tripsplit"]
+packages = ["tripfuelsplit"]

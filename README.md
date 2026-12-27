@@ -1,6 +1,6 @@
-# TripSplit
+# TripFuelSplit
 
-TripSplit splits the fuel of every trip into three parts, with models trained on your own fleet:
+TripFuelSplit splits the fuel of every trip into three parts, with models trained on your own fleet:
 
 **fuel used = what the trip needed + how it was driven + what is left**
 
@@ -14,7 +14,7 @@ Every car is judged by a model that never saw that car.
 
 ```
 pip install -e .            # add [catboost] for the CatBoost model
-tripsplit demo              # try it on a made-up fleet
+tripfuelsplit demo              # try it on a made-up fleet
 ```
 
 ## Your data
@@ -35,9 +35,9 @@ No table yet? `make_pieces` builds one from second-by-second records (trip, car,
 ## Use
 
 ```python
-from tripsplit import TripSplit
+from tripfuelsplit import TripFuelSplit
 
-m = TripSplit(road=["slope", "speed_limit", "temperature"],
+m = TripFuelSplit(road=["slope", "speed_limit", "temperature"],
               driving=["power", "braking", "cruise"],
               car_facts=["engine_litres", "weight"],
               place="place").fit(pieces)
@@ -53,7 +53,7 @@ m.save("fleet.pkl")
 Or from the command line, with the same names in a JSON file:
 
 ```
-tripsplit report pieces.csv --config config.json --out results
+tripfuelsplit report pieces.csv --config config.json --out results
 ```
 
 ## Read `check()` first

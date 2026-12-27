@@ -1,4 +1,4 @@
-"""Command line: tripsplit demo | tripsplit report DATA.csv --config CONFIG.json --out FOLDER"""
+"""Command line: tripfuelsplit demo | tripfuelsplit report DATA.csv --config CONFIG.json --out FOLDER"""
 import argparse
 import json
 import os
@@ -6,12 +6,12 @@ import os
 import pandas as pd
 
 from .demo import CAR, DRIVING, ROAD, make_demo
-from .model import TripSplit
+from .model import TripFuelSplit
 
 
 def report(data, config, out):
     os.makedirs(out, exist_ok=True)
-    m = TripSplit(**config).fit(data)
+    m = TripFuelSplit(**config).fit(data)
     check = m.check()
     trips, cars = m.outliers()
     for name, t in {"trips": m.explain(), "habits": m.habits(), "review_trips": trips, "review_cars": cars}.items():
@@ -26,11 +26,11 @@ def report(data, config, out):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="tripsplit", description="Split each trip's fuel into expected, driving and unexplained.")
+    p = argparse.ArgumentParser(prog="tripfuelsplit", description="Split each trip's fuel into expected, driving and unexplained.")
     s = p.add_subparsers(dest="cmd", required=True)
-    s.add_parser("demo", help="run on a made-up fleet").add_argument("--out", default="tripsplit_demo")
+    s.add_parser("demo", help="run on a made-up fleet").add_argument("--out", default="tripfuelsplit_demo")
     r = s.add_parser("report", help="train on your table and write all results")
-    r.add_argument("data"), r.add_argument("--config", required=True), r.add_argument("--out", default="tripsplit_out")
+    r.add_argument("data"), r.add_argument("--config", required=True), r.add_argument("--out", default="tripfuelsplit_out")
     a = p.parse_args(argv)
     if a.cmd == "demo":
         report(make_demo()[0], dict(road=ROAD, driving=DRIVING, car_facts=CAR, place="place"), a.out)

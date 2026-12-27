@@ -24,7 +24,7 @@ def _group_mean(v, w, g, n):
     return np.bincount(g, v * w, n) / np.maximum(np.bincount(g, w, n), 1e-12)
 
 
-class TripSplit:
+class TripFuelSplit:
     """Splits the fuel of each trip into expected + driving + unexplained litres.
 
     road:      columns the driver cannot change (road, traffic, weather, time). Numbers; gaps are allowed.
@@ -298,8 +298,8 @@ class TripSplit:
         """Open only files you saved yourself: the format can run code."""
         with open(path, "rb") as f:
             m = pickle.load(f)
-        if not isinstance(m, TripSplit):
-            raise ValueError("not a TripSplit file")
+        if not isinstance(m, TripFuelSplit):
+            raise ValueError("not a TripFuelSplit file")
         return m
 
     def _ready(self):
