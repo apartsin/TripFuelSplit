@@ -1,0 +1,76 @@
+# TripSplit
+
+TripSplit splits the fuel of every trip into three parts, with models trained on your own fleet:
+
+**fuel used = what the trip needed + how it was driven + what is left**
+
+- **What the trip needed** (Model A): the fuel to expect from the road, the traffic, the weather and the car. Model A also learns how people usually drive on such a road.
+- **How it was driven** (Model B): the extra or saved fuel from driving differently from the usual on that road.
+- **What is left**: fuel that neither model explains. Large and repeated leftovers are listed for a human to look at.
+
+Every car is judged by a model that never saw that car.
+
+## Install
+
+```
+pip install -e .            # add [catboost] for the CatBoost model
+tripsplit demo              # try it on a made-up fleet
+```
+
+## Your data
+
+One row per road piece (about 500 m works well):
+
+| column | meaning |
+|---|---|
+| `trip`, `car` | which trip and which car; each trip belongs to one car |
+| `km`, `litres` | length and fuel of the piece |
+| road columns | what the driver cannot change: slope, speed limit, traffic, temperature, hour |
+| car facts | engine size, weight and so on |
+| driving columns | how the piece was driven: power, braking, steady speed and so on |
+| `place` (optional) | name of the road stretch and direction, so the model can learn from other cars on it |
+
+No table yet? `make_pieces` builds one from second-by-second records (trip, car, time, speed, fuel rate, and optionally position and engine speed) and computes the driving columns.
+
+## Use
+
+```python
+from tripsplit import TripSplit
+
+m = TripSplit(road=["slope", "speed_limit", "temperature"],
+              driving=["power", "braking", "cruise"],
+              car_facts=["engine_litres", "weight"],
+              place="place").fit(pieces)
+
+m.check()        # how much is explained on unseen cars, next to simpler methods
+m.explain()      # one row per trip: expected + driving + unexplained litres
+m.habits()       # usual driving cost of each car or driver, with a range
+m.outliers()     # trips and cars for review
+m.explain(new)   # the same for new trips
+m.save("fleet.pkl")
+```
+
+Or from the command line, with the same names in a JSON file:
+
+```
+tripsplit report pieces.csv --config config.json --out results
+```
+
+## Read `check()` first
+
+- "Expected + driving" should beat "average of the same road". If it does not, use the simple average.
+- "Shuffled driving" should add about 0.
+- Ranges are wide for small fleets. At least 10 cars are needed; the tool warns below 20.
+
+## Good to know
+
+- **Car facts shape expected fuel, not expected driving.** Otherwise a car's facts work like its name tag, and its driver's habits are learned as normal. Name a measure in `by_car` only if it depends on the car itself, such as engine turns per km.
+- **Engine turns per km are partly the gearbox.** They explain a lot of fuel within one car, but they can blame a driver for the car's gearing when cars are compared.
+- **"Driving" means how the trip was driven, not why.** Load, wind or a trailer that you did not record can look like driving or end up in the leftover.
+- **`outliers()` gives suggestions, not confirmed faults.** A car is listed only if it stands out in both halves of its trips.
+- **`missing_facts()`** lists cars whose facts were never recorded; their split is less certain.
+- Open saved models only if you made them yourself.
+
+## Licence
+
+MIT. Alexander Apartsin and Yehudit Aperstein.

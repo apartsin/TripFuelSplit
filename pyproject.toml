@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tripsplit"
+version = "0.1.0"
+description = "Split each trip's fuel into what the trip needed, how it was driven, and what is left, with models trained on your own fleet"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Alexander Apartsin" }, { name = "Yehudit Aperstein" }]
+dependencies = ["numpy>=1.22", "pandas>=1.4", "scikit-learn>=1.1"]
+
+[project.optional-dependencies]
+catboost = ["catboost>=1.2"]
+test = ["pytest"]
+
+[project.scripts]
+tripsplit = "tripsplit.cli:main"
+
+[tool.setuptools]
+packages = ["tripsplit"]

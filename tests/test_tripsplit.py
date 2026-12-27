@@ -1,0 +1,128 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from tripsplit import TripSplit, make_demo, make_pieces
+from tripsplit.demo import CAR, COST, DRIVING, ROAD
+
+
+@pytest.fixture(scope="module")
+def fleet():
+    d, truth = make_demo(cars=40, trips=24, pieces=12, places=200, seed=1)
+    d.loc[d.car == "car05", "litres"] *= 1.35                       # a car that burns 35% more
+    bad = d.trip.isin(d[d.car == "car07"].trip.unique()[:1])
+    d.loc[bad, "litres"] *= 1.6                                     # one strange trip
+    return d, truth, TripSplit(ROAD, DRIVING, CAR, place="place").fit(d)
+
+
+def test_parts_add_up(fleet):
+    e = fleet[2].explain()
+    assert np.allclose(e.expected + e.driving + e.unexplained, e.litres)
+    assert np.allclose(e[[f"driving_{c}" for c in DRIVING]].sum(axis=1), e.driving)
+    assert np.isclose(e.litres.sum(), fleet[0].litres.sum())
+
+
+def test_planted_costs_are_found(fleet):
+    for c in DRIVING:
+        assert abs(fleet[2].cost_[c] - COST[c]) < 0.012
+
+
+def test_driving_litres_match_truth(fleet):
+    d, truth, m = fleet
+    e = m.explain().set_index("trip")
+    q = ~e.car.isin(["car05", "car07"])
+    pe, pt = e.driving / e.expected, (truth.driving / truth.need)[e.index]
+    own = lambda v: v - v.groupby(e.car).transform("mean")
+    cars = lambda v: v[q].groupby(e.car[q]).mean()
+    assert np.corrcoef(own(pe)[q], own(pt)[q])[0, 1] > 0.85         # trips of the same car
+    assert np.corrcoef(cars(pe), cars(pt))[0, 1] > 0.95             # habits of different cars
+
+
+def test_car_facts_do_not_hide_habits(fleet):
+    """Car facts used for expected driving work like a name tag and hide the habits of the car's driver."""
+    d, truth, m = fleet
+    name_tag = TripSplit(ROAD, DRIVING, CAR, by_car=DRIVING, place="place").fit(d)
+    real = (truth.driving / truth.need).groupby(truth.car).mean()
+    like = lambda k: np.corrcoef((lambda e: (e.driving / e.expected).groupby(e.car).mean())(k.explain())[real.index], real)[0, 1]
+    assert like(m) > like(name_tag) + 0.05
+
+
+def test_check_orders_the_methods(fleet):
+    c = fleet[2].check(repeats=100)["same_car"]
+    a, ab = c["expected fuel only (A)"], c["expected + driving (A and B)"]
+    assert ab > c["A + raw driving"] > a
+    assert ab > c["average of the same road (simple rival)"]
+    assert abs(c["A + shuffled driving (must add about 0)"] - a) < 2
+
+
+def test_each_car_is_held_out(fleet):
+    d, _, m = fleet
+    for k, a in enumerate(m.models_):
+        seen = set(a["table"]["own"].index.get_level_values("car"))
+        assert not seen & set(m.fold_.index[m.fold_ == k])
+
+
+def test_outliers_find_the_planted_car_and_trip(fleet):
+    trips, cars = fleet[2].outliers()
+    assert cars.car.iloc[0] == "car05" and len(cars) <= 5
+    assert trips.car.iloc[0] == "car07"
+
+
+def test_habits_and_drivers(fleet):
+    d, _, m = fleet
+    h = m.habits()
+    assert (h.low <= h.driving_percent).all() and (h.driving_percent <= h.high).all()
+    names = pd.Series(np.where(np.arange(d.trip.max() + 1) % 2, "Ann", "Ben"))
+    assert set(m.habits(by=names).who) == {"Ann", "Ben"}
+
+
+def test_new_trips_save_and_load(fleet, tmp_path):
+    d, _, m = fleet
+    new, _ = make_demo(cars=3, trips=3, pieces=12, places=200, seed=1)
+    new["car"] = "new_" + new.car
+    m.save(tmp_path / "m.pkl")
+    a, b = m.explain(new), TripSplit.load(tmp_path / "m.pkl").explain(new)
+    pd.testing.assert_frame_equal(a, b)
+    old = d[d.trip < 5]
+    x, y = m.explain(old).set_index("trip"), m.explain().set_index("trip").loc[range(5)]
+    assert np.allclose(x.expected, y.expected)                      # known cars keep their held-out model
+
+
+def test_order_of_rows_does_not_matter():
+    d, _ = make_demo(cars=10, trips=6, pieces=8, places=80)
+    kw = dict(road=ROAD, driving=DRIVING, car_facts=CAR, place="place")
+    m = TripSplit(**kw)
+    with pytest.warns(UserWarning):
+        m.fit(d)
+    e1 = m.explain(d).set_index("trip").sort_index()
+    e2 = m.explain(d.sample(frac=1, random_state=3)).set_index("trip").sort_index()
+    assert np.allclose(e1.expected, e2.expected) and np.allclose(e1.driving, e2.driving)
+
+
+def test_bad_tables_are_refused():
+    d, _ = make_demo(cars=10, trips=2, pieces=4)
+    m = TripSplit(ROAD, DRIVING, CAR)
+    for change, word in ((lambda x: x.drop(columns="power"), "missing"), (lambda x: x.assign(power=np.nan), "gaps"),
+                         (lambda x: x.assign(litres=0), "above 0"), (lambda x: x.assign(trip=0), "shared"), (lambda x: x[x.car < "car05"], "cars")):
+        with pytest.raises(ValueError, match=word):
+            m.fit(change(d))
+    with pytest.raises(RuntimeError):
+        m.explain()
+    with pytest.raises(ValueError, match="both"):
+        TripSplit(["power"], ["power"])
+
+
+def test_missing_facts_are_reported(fleet):
+    d = fleet[0].copy()
+    d.loc[d.car == "car03", "engine_litres"] = np.nan
+    assert fleet[2].missing_facts(d).to_dict() == {"car03": "engine_litres"}
+
+
+def test_pieces_from_raw_records():
+    t = np.arange(0, 201)                                            # 200 s at 36 km/h = 2 km, steady, heading north
+    p = pd.DataFrame({"trip": 1, "car": "a", "time": t, "speed": 36.0, "litres_per_hour": 1.8, "lat": 40 + t * 10 / 111320, "lon": 20.0, "rpm": 1500, "temperature": 5})
+    x = make_pieces(p)
+    assert np.isclose(x.km.sum(), 2, atol=0.06) and np.isclose(x.litres.sum(), 0.1, atol=0.004)
+    assert np.allclose(x.braking, 0) and np.allclose(x.launch, 0) and np.allclose(x.speed_sq, 100)
+    assert (x.cruise > 0.97).all() and np.allclose(x.revs, 2500) and x.place.str.endswith("N").all() and (x.temperature == 5).all()
+    assert np.allclose(x.power, (10 * 0.132 + 0.000302 * 1000) * 100 * 1.5)

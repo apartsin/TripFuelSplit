@@ -1,0 +1,308 @@
+"""Model A: fuel and driving to expect from the road, the weather and the car. Model B: fuel from driving beyond the expected."""
+import pickle
+import warnings
+
+import numpy as np
+import pandas as pd
+
+
+def _trees(seed):
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    return HistGradientBoostingRegressor(max_iter=200, max_leaf_nodes=31, min_samples_leaf=40, learning_rate=0.08,
+                                         l2_regularization=5, early_stopping=False, random_state=seed)
+
+
+def _catboost(seed):
+    try:
+        from catboost import CatBoostRegressor
+    except ImportError as e:
+        raise ImportError("model='catboost' needs: pip install catboost") from e
+    return CatBoostRegressor(iterations=1200, learning_rate=0.08, depth=8, l2_leaf_reg=5, random_seed=seed, verbose=0, allow_writing_files=False)
+
+
+def _group_mean(v, w, g, n):
+    return np.bincount(g, v * w, n) / np.maximum(np.bincount(g, w, n), 1e-12)
+
+
+class TripSplit:
+    """Splits the fuel of each trip into expected + driving + unexplained litres.
+
+    road:      columns the driver cannot change (road, traffic, weather, time). Numbers; gaps are allowed.
+    driving:   columns that say how the piece was driven. Numbers without gaps.
+    car_facts: columns about the car (engine size, weight). They shape the expected fuel, not the expected driving:
+               otherwise a car's facts work like its name tag, and its driver's habits are learned as normal driving.
+    by_car:    driving columns that do depend on the car itself, such as engine turns per km; these also use car_facts.
+    place:   optional column naming the stretch of road (with direction). With it, the model also learns what the
+             fleet's other cars usually burn and do there, each compared with its own usual level.
+    model:   "trees" (default) or "catboost".
+
+    Every car is judged by a model that never saw that car: cars are dealt into `folds` groups, and each group is
+    predicted by the model trained on the others. A car that was not in the training data gets the mean of all models.
+    """
+
+    def __init__(self, road, driving, car_facts=(), by_car=(), place=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0):
+        if model not in ("trees", "catboost"):
+            raise ValueError("model must be 'trees' or 'catboost'")
+        self.road, self.driving, self.place = list(road), list(driving), place
+        self.trip, self.car, self.km, self.litres = trip, car, km, litres
+        self.model, self.folds, self.seed = model, int(folds), seed
+        self.car_facts, self.by_car = list(car_facts), list(by_car)
+        named = self.road + self.car_facts + self.driving
+        if len(set(named)) < len(named):
+            raise ValueError(f"listed in two places, for example as both road and driving: {sorted({c for c in named if named.count(c) > 1})}")
+        if set(self.by_car) - set(self.driving):
+            raise ValueError("by_car may only name driving columns")
+        if not self.driving:
+            raise ValueError("give at least one driving column")
+
+    # ---------- reading the table ----------
+    def _read(self, d):
+        cols = [self.trip, self.car, self.km, self.litres, *self.road, *self.car_facts, *self.driving] + ([self.place] if self.place else [])
+        gone = [c for c in cols if c not in d.columns]
+        if gone:
+            raise ValueError(f"missing columns: {gone}")
+        d = d[cols].reset_index(drop=True)
+        for c in [self.km, self.litres, *self.driving]:
+            if not np.isfinite(d[c].astype(float)).all():
+                raise ValueError(f"column '{c}' has gaps or infinite values; drop or fill those rows first")
+        if (d[self.km] <= 0).any() or (d[self.litres] <= 0).any():
+            raise ValueError("km and litres must be above 0 in every row")
+        if d.groupby(self.trip)[self.car].nunique().max() > 1:
+            raise ValueError("a trip number is shared by two cars; make trip numbers unique")
+        return d
+
+    def _targets(self, d):
+        return np.column_stack([np.log(d[self.litres].astype(float) / d[self.km].astype(float)), d[self.driving].astype(float)])
+
+    # ---------- what the other cars do on the same stretch ----------
+    def _place_table(self, d, T):
+        """Per place: summed difference of each car from its own usual level (roads and cars solved in turns)."""
+        w = d[self.km].to_numpy(float)
+        ci, cars = pd.factorize(d[self.car])
+        pi, places = pd.factorize(d[self.place])
+        n, m = len(cars), len(places)
+        S = np.empty((len(d), T.shape[1]))
+        for j, t in enumerate(T.T):
+            level = _group_mean(t - np.average(t, weights=w), w, ci, n)
+            for _ in range(5):
+                road = np.bincount(pi, w * (t - level[ci]), m) / (np.bincount(pi, w, m) + 0.5)
+                level = _group_mean(t - road[pi], w, ci, n)
+            S[:, j] = (t - level[ci]) * w
+        f = pd.DataFrame(np.column_stack([S, w])).assign(place=d[self.place].to_numpy(), car=d[self.car].to_numpy())
+        return dict(all=f.drop(columns="car").groupby("place").sum(), own=f.groupby(["place", "car"]).sum())
+
+    def _inputs(self, d, table):
+        X = d[self.car_facts + self.road].to_numpy(float) if self.car_facts + self.road else np.empty((len(d), 0))
+        if table is None:
+            return X
+        a = table["all"].reindex(d[self.place]).to_numpy(float)
+        own = table["own"].reindex(pd.MultiIndex.from_arrays([d[self.place], d[self.car]])).to_numpy(float)
+        s = np.nan_to_num(a) - np.nan_to_num(own)
+        w = s[:, -1]
+        seen = w > 1e-6
+        return np.column_stack([X, np.where(seen[:, None], s[:, :-1] / np.maximum(w, 1e-6)[:, None], np.nan), np.where(seen, w, 0)])
+
+    # ---------- model A ----------
+    def _fit_a(self, d, T):
+        table = self._place_table(d, T) if self.place else None
+        X, w = self._inputs(d, table), d[self.km].to_numpy(float)
+        if X.shape[1] == len(self.car_facts):
+            raise ValueError("give road columns, a place column, or both")
+        make = _trees if self.model == "trees" else _catboost
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return dict(table=table, models=[make(self.seed + j).fit(X[:, self._first(j):], t, sample_weight=w) for j, t in enumerate(T.T)])
+
+    def _first(self, j):
+        """Car facts are the first inputs; expected driving skips them unless the measure depends on the car."""
+        return 0 if j == 0 or self.driving[j - 1] in self.by_car else len(self.car_facts)
+
+    def _predict_a(self, m, d):
+        X = self._inputs(d, m["table"])
+        return np.column_stack([k.predict(X[:, self._first(j):]) for j, k in enumerate(m["models"])])
+
+    def _expect(self, d):
+        """Expected log fuel and driving of each row, from models that did not see the row's car."""
+        fold = d[self.car].map(self.fold_).to_numpy(float)
+        out = np.zeros((len(d), 1 + len(self.driving)))
+        new = np.isnan(fold)
+        for f, m in enumerate(self.models_):
+            for q, share in ((fold == f, 1.0), (new, 1.0 / len(self.models_))):
+                if q.any():
+                    out[q] += share * self._predict_a(m, d[q])
+        return out
+
+    # ---------- trips ----------
+    def _trips(self, d, P):
+        w = d[self.km].to_numpy(float)
+        ti, names = pd.factorize(d[self.trip])
+        n = len(names)
+        g = lambda v: np.bincount(ti, v, n)
+        t = pd.DataFrame({"trip": names, "car": d.groupby(ti)[self.car].first().to_numpy(), "km": g(w),
+                          "litres": g(d[self.litres].to_numpy(float)), "expected": g(np.exp(P[:, 0]) * w)})
+        T = d[self.driving].to_numpy(float)
+        X = np.column_stack([g((T[:, j] - P[:, j + 1]) * w) for j in range(T.shape[1])]) / t.km.to_numpy()[:, None]
+        raw = np.column_stack([g(v * w) for v in T.T]) / t.km.to_numpy()[:, None]
+        return t, X, raw
+
+    @staticmethod
+    def _fit_b(y, X, w, car):
+        """Cost of driving, learned only from differences between trips of the same car."""
+        c, names = pd.factorize(car)
+        n = len(names)
+        z = np.column_stack([x - _group_mean(x, w, c, n)[c] for x in X.T])
+        r = y - _group_mean(y, w, c, n)[c]
+        return np.linalg.solve(z.T @ (z * w[:, None]) + 1e-3 * np.diag((z ** 2 * w[:, None]).sum(0) + 1e-12), z.T @ (r * w))
+
+    # ---------- public ----------
+    def fit(self, data):
+        """Train on your fleet. data: one row per road piece."""
+        d = self._read(data)
+        r = np.random.default_rng(self.seed)
+        size = d.groupby(self.car)[self.km].sum().sort_values()
+        if len(size) < 2 * self.folds:
+            raise ValueError(f"{len(size)} cars; at least {2 * self.folds} are needed for {self.folds} groups")
+        if len(size) < 20:
+            warnings.warn(f"only {len(size)} cars: expect wide ranges in check()")
+        f = np.concatenate([r.permutation(self.folds) for _ in range(-(-len(size) // self.folds))])[:len(size)]
+        self.fold_ = pd.Series(f, index=size.index)
+        T, fold = self._targets(d), d[self.car].map(self.fold_).to_numpy()
+        self.models_ = [self._fit_a(d[fold != k].reset_index(drop=True), T[fold != k]) for k in range(self.folds)]
+        P = self._expect(d)
+        t, X, raw = self._trips(d, P)
+        w, y = t.km.to_numpy(), np.log(t.litres / t.expected).to_numpy()
+        self.centre_ = np.average(X, axis=0, weights=w)
+        self.cost_ = pd.Series(self._fit_b(y, X, w, t.car), index=self.driving)
+        self.train_ = dict(trips=t, X=X, raw=raw, usual=self._average(d) if self.place else None)
+        return self
+
+    def _average(self, d):
+        """The simple rival: average litres per km of the other groups' cars on the same stretch."""
+        fold, out = d[self.car].map(self.fold_).to_numpy(), np.empty(len(d))
+        for k in range(self.folds):
+            a = d[fold != k]
+            s = a.groupby(self.place)[[self.litres, self.km]].sum()
+            v = d.loc[fold == k, self.place].map(s[self.litres] / s[self.km])
+            out[fold == k] = v.fillna(a[self.litres].sum() / a[self.km].sum()).to_numpy()
+        ti = pd.factorize(d[self.trip])[0]
+        return np.bincount(ti, out * d[self.km].to_numpy(float))
+
+    def explain(self, data=None):
+        """One row per trip: litres = expected + driving + unexplained, and the driving part split by measure."""
+        self._ready()
+        t, X = (self.train_["trips"], self.train_["X"]) if data is None else self._trips(*(lambda d: (d, self._expect(d)))(self._read(data)))[:2]
+        part = (X - self.centre_) * self.cost_.to_numpy()
+        s = part.sum(1)
+        drive = t.expected.to_numpy() * np.expm1(s)
+        rate = np.where(np.abs(s) > 1e-9, drive / np.where(np.abs(s) > 1e-9, s, 1), t.expected)   # shares by size in log fuel
+        out = t.assign(driving=drive, unexplained=t.litres - t.expected - drive)
+        for j, c in enumerate(self.driving):
+            out[f"driving_{c}"] = part[:, j] * rate
+        return out
+
+    def check(self, repeats=500):
+        """How much of the fuel differences between trips is explained, on cars the models did not see. Ranges resample cars."""
+        self._ready()
+        t, X, raw = self.train_["trips"], self.train_["X"], self.train_["raw"]
+        w, a = t.km.to_numpy(), np.log(t.litres / t.expected).to_numpy()
+        fold, r = t.car.map(self.fold_).to_numpy(), np.random.default_rng(self.seed)
+        ci, cars = pd.factorize(t.car)
+
+        def left(M):
+            e = a.copy()
+            for k in range(self.folds):
+                q = fold != k
+                e[~q] -= (M[~q] - np.average(M[q], axis=0, weights=w[q])) @ self._fit_b(a[q], M[q], w[q], t.car[q])
+            return e
+        mixed = X.copy()
+        for k in range(len(cars)):
+            q = np.flatnonzero(ci == k)
+            mixed[q] = X[r.permutation(q)]
+        rows = {}
+        if self.train_["usual"] is not None:
+            rows["average of the same road (simple rival)"] = np.log(t.litres / self.train_["usual"]).to_numpy()
+        rows.update({"expected fuel only (A)": a, "expected + driving (A and B)": left(X), "A + raw driving": left(raw), "A + shuffled driving (must add about 0)": left(mixed)})
+        n = len(cars)
+        B = np.array([np.bincount(r.integers(0, n, n), minlength=n) for _ in range(repeats)] + [np.ones(n)])
+        centre = lambda v: v - np.average(v, weights=w)
+        own = lambda v: v - _group_mean(v, w, ci, n)[ci]
+        total = np.log(t.litres / t.km).to_numpy()
+        out = []
+        for name, e in rows.items():
+            row = {"what": name}
+            for label, f in (("all_trips", centre), ("same_car", own)):
+                s = 100 * (1 - B @ np.bincount(ci, w * f(e) ** 2, n) / (B @ np.bincount(ci, w * f(total) ** 2, n)))
+                row[label], row[label + "_low"], row[label + "_high"] = s[-1], *np.percentile(s[:-1], [2.5, 97.5])
+            row["typical_error_percent"] = 100 * float(np.median(np.abs(np.expm1(centre(e)))))
+            out.append(row)
+        return pd.DataFrame(out).set_index("what").round(1)
+
+    def habits(self, data=None, by=None, repeats=300, min_trips=10):
+        """Fuel cost of how each car (or driver) is usually driven, in percent of the expected fuel, with a 95% range over trips.
+        by: optional Series or dict from trip to driver; without it the rows are cars."""
+        e = self.explain(data)
+        who = e.trip.map(by) if by is not None else e.car
+        r, rows = np.random.default_rng(self.seed), []
+        for k, g in e.groupby(who):
+            if len(g) < min_trips:
+                continue
+            v, x = g[["driving"] + [f"driving_{c}" for c in self.driving]].to_numpy(), g.expected.to_numpy()
+            i = r.integers(0, len(g), (repeats, len(g)))
+            b = 100 * v[:, 0][i].sum(1) / x[i].sum(1)
+            rows.append([k, len(g), g.km.sum(), *(100 * v.sum(0) / x.sum())[:1], *np.percentile(b, [2.5, 97.5]), *(100 * v.sum(0) / x.sum())[1:]])
+        cols = ["who", "trips", "km", "driving_percent", "low", "high"] + [f"{c}_percent" for c in self.driving]
+        return pd.DataFrame(rows, columns=cols).sort_values("driving_percent", ascending=False).reset_index(drop=True)
+
+    def outliers(self, data=None, trip_limit=3.5, car_limit=2.5, min_percent=10, min_trips=10):
+        """Suggestions for a human to look at: trips and cars whose fuel the two models do not explain. Not confirmed faults.
+        Returns (trips, cars). A trip is compared with trips of similar length; a car must stand out in both halves of its trips.
+        Gaps smaller than `min_percent` of the fuel are left out, however unusual."""
+        e = self.explain(data)
+        gap = np.log(e.litres / (e.expected + e.driving))
+        ci, cars = pd.factorize(e.car)
+        w = e.km.to_numpy()
+        level = _group_mean(gap.to_numpy(), w, ci, len(cars))
+        rest = gap - level[ci]
+        band = pd.qcut(e.km.rank(method="first"), min(5, max(1, len(e) // 50)), labels=False)
+        mad = lambda v: 1.4826 * np.median(np.abs(v - np.median(v))) + 1e-9
+        score = (rest - rest.groupby(band).transform("median")) / rest.groupby(band).transform(mad)
+        size = 100 * np.expm1(gap)
+        trips = e.assign(unexplained_percent=size, score=score)[(score.abs() > trip_limit) & (size.abs() >= min_percent)]
+        half = e.groupby("car").cumcount() % 2
+        count = np.bincount(ci, minlength=len(cars))
+        ok = count >= min_trips
+        z = []
+        for h in (None, 0, 1):
+            q = np.ones(len(e), bool) if h is None else (half == h).to_numpy()
+            v = _group_mean(gap.to_numpy()[q], w[q], ci[q], len(cars))
+            z.append((v - np.median(v[ok])) / mad(v[ok]) if ok.sum() > 2 else np.zeros(len(cars)))
+        c = pd.DataFrame({"car": cars, "trips": count, "unexplained_percent": 100 * np.expm1(level), "score": z[0], "first_half": z[1], "second_half": z[2]})
+        same = (np.sign(c.first_half) == np.sign(c.second_half)) & (np.minimum(c.first_half.abs(), c.second_half.abs()) > car_limit / 2)
+        c = c[ok & (c.score.abs() > car_limit) & same & (c.unexplained_percent.abs() >= min_percent)]
+        by = lambda f: f.reindex(f.score.abs().sort_values(ascending=False).index).reset_index(drop=True)
+        return by(trips), by(c)
+
+    def missing_facts(self, data):
+        """Cars for which a road column or a car fact was never recorded: their split is less certain."""
+        d = self._read(data)
+        m = d[self.road + self.car_facts].isna().groupby(d[self.car]).all()
+        m = m[m.any(axis=1)]
+        return m.apply(lambda r: ", ".join(r.index[r]), axis=1).rename("never_recorded")
+
+    def save(self, path):
+        self._ready()
+        with open(path, "wb") as f:
+            pickle.dump(self, f)
+
+    @staticmethod
+    def load(path):
+        """Open only files you saved yourself: the format can run code."""
+        with open(path, "rb") as f:
+            m = pickle.load(f)
+        if not isinstance(m, TripSplit):
+            raise ValueError("not a TripSplit file")
+        return m
+
+    def _ready(self):
+        if not hasattr(self, "models_"):
+            raise RuntimeError("call fit() first")
