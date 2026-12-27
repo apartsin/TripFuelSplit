@@ -10,11 +10,15 @@ TripFuelSplit splits the fuel of every trip into three parts, with models traine
 
 Every car is judged by a model that never saw that car.
 
+This is not a calculator for sharing petrol costs. It is for fleets that log their trips and want to know why a trip used the fuel it did.
+
+Status: first version. The tests use made-up fleets with known answers.
+
 ## Install
 
 ```
-pip install -e .            # add [catboost] for the CatBoost model
-tripfuelsplit demo              # try it on a made-up fleet
+pip install git+https://github.com/apartsin/TripFuelSplit
+tripfuelsplit demo          # try it on a made-up fleet
 ```
 
 ## Your data
@@ -55,6 +59,8 @@ Or from the command line, with the same names in a JSON file:
 ```
 tripfuelsplit report pieces.csv --config config.json --out results
 ```
+
+`TripFuelSplit(..., model="catboost")` uses CatBoost in place of the built-in trees; install it with `pip install catboost`.
 
 ## Read `check()` first
 
