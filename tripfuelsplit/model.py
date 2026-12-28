@@ -6,6 +6,9 @@ import numpy as np
 import pandas as pd
 
 
+CO2 = {"petrol": 2.35, "diesel": 2.69}          # kg from the exhaust per litre burnt (US EPA: 8,887 and 10,180 g per US gallon)
+
+
 def _trees(seed):
     from sklearn.ensemble import HistGradientBoostingRegressor
     return HistGradientBoostingRegressor(max_iter=200, max_leaf_nodes=31, min_samples_leaf=40, learning_rate=0.08,
@@ -36,19 +39,26 @@ class TripFuelSplit:
                shown apart from driving while moving. More waiting than usual can be a red light, a jam or a parked car: the tool cannot tell.
     place:   optional column naming the stretch of road (with direction). With it, the model also learns what the
              fleet's other cars usually burn and do there, each compared with its own usual level.
+    jams:    optional: ("pace", "moving_pace", "stops", "piece"), the columns that make_pieces writes for minutes per km, minutes per km
+             while moving, number of stops, and the running number of the piece within the trip. The litres that go with likely traffic
+             jams are then shown apart. A piece is marked when it took at least 1.5 times the usual time (and 1.25 times while moving), and the car
+             either stopped at two or more places, at least one more than usual, or the piece before or after was as slow. A mark is a sign of a jam, not a proof.
     model:   "trees" (default) or "catboost".
 
     Every car is judged by a model that never saw that car: cars are dealt into `folds` groups, and each group is
     predicted by the model trained on the others. A car that was not in the training data gets the mean of all models.
     """
 
-    def __init__(self, road, driving, car_facts=(), by_car=(), waiting=(), place=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0):
+    def __init__(self, road, driving, car_facts=(), by_car=(), waiting=(), place=None, jams=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0):
         if model not in ("trees", "catboost"):
             raise ValueError("model must be 'trees' or 'catboost'")
         self.road, self.driving, self.place = list(road), list(driving), place
         self.trip, self.car, self.km, self.litres = trip, car, km, litres
         self.model, self.folds, self.seed = model, int(folds), seed
         self.car_facts, self.by_car, self.waiting = list(car_facts), list(by_car), list(waiting)
+        self.jams = list(jams) if jams else None
+        if self.jams and len(self.jams) != 4:
+            raise ValueError("jams needs four columns: pace, moving pace, stops, piece number")
         named = self.road + self.car_facts + self.driving
         if len(set(named)) < len(named):
             raise ValueError(f"listed in two places, for example as both road and driving: {sorted({c for c in named if named.count(c) > 1})}")
@@ -62,6 +72,7 @@ class TripFuelSplit:
     # ---------- reading the table ----------
     def _read(self, d):
         cols = [self.trip, self.car, self.km, self.litres, *self.road, *self.car_facts, *self.driving] + ([self.place] if self.place else [])
+        cols += [c for c in (getattr(self, "jams", None) or []) if c not in cols]
         gone = [c for c in cols if c not in d.columns]
         if gone:
             raise ValueError(f"missing columns: {gone}")
@@ -71,12 +82,33 @@ class TripFuelSplit:
                 raise ValueError(f"column '{c}' has gaps or infinite values; drop or fill those rows first")
         if (d[self.km] <= 0).any() or (d[self.litres] <= 0).any():
             raise ValueError("km and litres must be above 0 in every row")
+        if getattr(self, "jams", None):
+            pace, moving, stops, piece = (d[c].astype(float) for c in self.jams)
+            if not ((pace > 0) & (moving > 0) & (stops >= 0) & np.isfinite(piece)).all():
+                raise ValueError("the jams columns need a pace above 0, a number of stops and a piece number in every row")
+            if d.duplicated([self.trip, self.jams[3]]).any():
+                raise ValueError("a piece number appears twice in one trip")
         if d.groupby(self.trip)[self.car].nunique().max() > 1:
             raise ValueError("a trip number is shared by two cars; make trip numbers unique")
         return d
 
     def _targets(self, d):
-        return np.column_stack([np.log(d[self.litres].astype(float) / d[self.km].astype(float)), d[self.driving].astype(float)])
+        T = np.column_stack([np.log(d[self.litres].astype(float) / d[self.km].astype(float)), d[self.driving].astype(float)])
+        return np.column_stack([T, self._speed(d)]) if getattr(self, "jams", None) else T
+
+    def _speed(self, d):
+        """Log time per km, log time per km while moving, and stops."""
+        return np.column_stack([np.log(d[self.jams[0]].astype(float)), np.log(d[self.jams[1]].astype(float)), d[self.jams[2]].astype(float)])
+
+    def _jam(self, d, P):
+        """Marks the pieces that look like a traffic jam, against the usual time and stops there."""
+        got, usual = self._speed(d), P[:, 1 + len(self.driving):]
+        slow = (got[:, 0] - usual[:, 0] >= np.log(1.5)) & (got[:, 1] - usual[:, 1] >= np.log(1.25))
+        f = pd.DataFrame({"t": pd.factorize(d[self.trip])[0], "p": d[self.jams[3]].to_numpy(float), "s": slow}).sort_values(["t", "p"])
+        near = np.zeros(len(f), bool)
+        for k in (1, -1):
+            near |= ((f.t == f.t.shift(k)) & ((f.p - f.p.shift(k)).abs() == 1) & f.s.shift(k, fill_value=False)).to_numpy()
+        return slow & (((got[:, 2] >= 2) & (got[:, 2] - usual[:, 2] >= 1)) | pd.Series(near, f.index).sort_index().to_numpy())
 
     # ---------- what the other cars do on the same stretch ----------
     def _place_table(self, d, T):
@@ -119,7 +151,7 @@ class TripFuelSplit:
 
     def _first(self, j):
         """Car facts are the first inputs; expected driving skips them unless the measure depends on the car."""
-        return 0 if j == 0 or self.driving[j - 1] in self.by_car else len(self.car_facts)
+        return 0 if j == 0 or (j <= len(self.driving) and self.driving[j - 1] in self.by_car) else len(self.car_facts)
 
     def _predict_a(self, m, d):
         X = self._inputs(d, m["table"])
@@ -128,7 +160,7 @@ class TripFuelSplit:
     def _expect(self, d):
         """Expected log fuel and driving of each row, from models that did not see the row's car."""
         fold = d[self.car].map(self.fold_).to_numpy(float)
-        out = np.zeros((len(d), 1 + len(self.driving)))
+        out = np.zeros((len(d), 1 + len(self.driving) + (3 if getattr(self, "jams", None) else 0)))
         new = np.isnan(fold)
         for f, m in enumerate(self.models_):
             for q, share in ((fold == f, 1.0), (new, 1.0 / len(self.models_))):
@@ -145,7 +177,12 @@ class TripFuelSplit:
         t = pd.DataFrame({"trip": names, "car": d.groupby(ti)[self.car].first().to_numpy(), "km": g(w),
                           "litres": g(d[self.litres].to_numpy(float)), "expected": g(np.exp(P[:, 0]) * w)})
         T = d[self.driving].to_numpy(float)
-        X = np.column_stack([g((T[:, j] - P[:, j + 1]) * w) for j in range(T.shape[1])]) / t.km.to_numpy()[:, None]
+        off = (T - P[:, 1:1 + T.shape[1]]) * w[:, None]
+        if getattr(self, "jams", None):                             # departures outside jams, then inside
+            jam = self._jam(d, P)
+            off = np.column_stack([off * ~jam[:, None], off * jam[:, None]])
+            t["jam_km"] = g(w * jam)
+        X = np.column_stack([g(v) for v in off.T]) / t.km.to_numpy()[:, None]
         raw = np.column_stack([g(v * w) for v in T.T]) / t.km.to_numpy()[:, None]
         return t, X, raw
 
@@ -177,8 +214,18 @@ class TripFuelSplit:
         w, y = t.km.to_numpy(), np.log(t.litres / t.expected).to_numpy()
         self.centre_ = np.average(X, axis=0, weights=w)
         self.const_ = float(np.average(y, weights=w))              # fixed correction: a trip driven as usual leaves nothing on average
-        self.cost_ = pd.Series(self._fit_b(y, X, w, t.car), index=self.driving)
-        self.train_ = dict(trips=t, X=X, raw=raw, usual=self._average(d) if self.place else None)
+        cost = self._fit_b(y, X, w, t.car)
+        n = len(self.driving)
+        self.cost_ = pd.Series(cost[:n], index=self.driving)
+        if self.jams:                                              # a trip without a jam has a jam part of exactly 0
+            self.jam_cost_ = pd.Series(cost[n:], index=self.driving)
+            self.const_ -= float(self.centre_[n:] @ cost[n:])
+            self.centre_[n:] = 0
+        self.range_ = []
+        for k in range(self.folds):
+            a = d.loc[fold != k, self.road + self.car_facts].astype(float)
+            self.range_.append((a.min(), a.max()))
+        self.train_ = dict(trips=t, X=X, raw=raw, usual=self._average(d) if self.place else None, trust=self._doubts(d))
         return self
 
     def _average(self, d):
@@ -194,20 +241,24 @@ class TripFuelSplit:
 
     def explain(self, data=None):
         """One row per trip: litres = expected + driving + unexplained, and the driving part split by measure.
-        With `waiting` columns named: driving = waiting + moving."""
+        With `waiting` columns named: driving = waiting + moving. With `jams`: driving = waiting + moving + jam."""
         self._ready()
         t, X = (self.train_["trips"], self.train_["X"]) if data is None else self._trips(*(lambda d: (d, self._expect(d)))(self._read(data)))[:2]
         t = t.assign(expected=t.expected * np.exp(getattr(self, "const_", 0.0)))
-        part = (X - self.centre_) * self.cost_.to_numpy()
+        jams, n = bool(getattr(self, "jams", None)), len(self.driving)
+        part = (X - self.centre_) * (np.r_[self.cost_, self.jam_cost_] if jams else self.cost_.to_numpy())
         s = part.sum(1)
         drive = t.expected.to_numpy() * np.expm1(s)
         rate = np.where(np.abs(s) > 1e-9, drive / np.where(np.abs(s) > 1e-9, s, 1), t.expected)   # shares by size in log fuel
         out = t.assign(driving=drive, unexplained=t.litres - t.expected - drive)
         for j, c in enumerate(self.driving):
-            out[f"driving_{c}"] = part[:, j] * rate
+            out[f"driving_{c}"] = (part[:, j] + (part[:, n + j] if jams else 0)) * rate
+        if jams:
+            out["jam"] = part[:, n:].sum(1) * rate
         if getattr(self, "waiting", None):
-            out["waiting"] = out[[f"driving_{c}" for c in self.waiting]].sum(axis=1)
-            out["moving"] = out.driving - out.waiting
+            out["waiting"] = part[:, [self.driving.index(c) for c in self.waiting]].sum(1) * rate
+        if jams or getattr(self, "waiting", None):
+            out["moving"] = out.driving - (out.waiting if "waiting" in out else 0) - (out.jam if jams else 0)
         return out
 
     def check(self, repeats=500):
@@ -250,7 +301,8 @@ class TripFuelSplit:
     def habits(self, data=None, by=None, repeats=300, min_trips=10):
         """Fuel cost of how each car (or driver) is usually driven, in percent of the expected fuel, with a 95% range over trips.
         by: optional Series or dict from trip to driver; without it the rows are cars."""
-        e, more = self.explain(data), [f"driving_{c}" for c in self.driving] + (["waiting", "moving"] if getattr(self, "waiting", None) else [])
+        e = self.explain(data)
+        more = [f"driving_{c}" for c in self.driving] + [c for c in ("waiting", "jam", "moving") if c in e]
         who = e.trip.map(by) if by is not None else e.car
         r, rows = np.random.default_rng(self.seed), []
         for k, g in e.groupby(who):
@@ -292,11 +344,103 @@ class TripFuelSplit:
         by = lambda f: f.reindex(f.score.abs().sort_values(ascending=False).index).reset_index(drop=True)
         return by(trips), by(c)
 
-    def report(self, path, title="Fleet fuel report", data=None, check=None):
-        """Write a one-page HTML summary for a fleet manager. data: optional new trips; the trust line always comes from the training fleet."""
+    # ---------- how far to trust the split of one trip ----------
+    def _doubts(self, d):
+        """Per trip: the share of its km that is outside what the model has seen, and the names of missing or unusual columns."""
+        fold = d[self.car].map(self.fold_).to_numpy(float)
+        w = d[self.km].to_numpy(float)
+        ti, names = pd.factorize(d[self.trip])
+        km = np.bincount(ti, w)
+        out = pd.DataFrame({"trip": names, "km": km})
+        if self.place:
+            seen = np.zeros(len(d), bool)
+            for f, m in enumerate(self.models_):
+                q = (fold == f) | np.isnan(fold)
+                if q.any():
+                    seen[q] |= self._inputs(d[q], m["table"])[:, -1] > 1e-6
+            out["new_road"] = np.bincount(ti, w * ~seen) / km
+        X = d[self.road + self.car_facts].astype(float)
+        lo, hi = (pd.concat([r[i] for r in self.range_], axis=1).T.reset_index(drop=True) for i in (0, 1))
+        k = np.where(np.isnan(fold), 0, fold).astype(int)
+        lo_, hi_ = lo.to_numpy()[k], hi.to_numpy()[k]
+        new = np.isnan(fold)
+        lo_[new], hi_[new] = lo.min().to_numpy(), hi.max().to_numpy()
+        room = 0.05 * (hi_ - lo_)                                   # a little beyond the known range is still fine
+        lo_, hi_ = lo_ - room, hi_ + room
+        odd = ((X.to_numpy() < lo_) | (X.to_numpy() > hi_)) * w[:, None]
+        gap = X.isna().to_numpy() * w[:, None]
+        share = lambda M: np.column_stack([np.bincount(ti, v) / km for v in M.T]) if M.shape[1] else np.zeros((len(names), 0))
+        a, r = len(self.road), np.array(self.road + self.car_facts, dtype=object)
+        put = lambda M, c, limit: [", ".join(c[q > limit]) for q in M]
+        O, G = share(odd), share(gap)
+        out["odd_road"], out["odd_car"] = put(O[:, :a], r[:a], 0.25), put(O[:, a:], r[a:], 0.25)
+        never = d[self.road].isna().all().to_numpy()
+        out["gap_road"] = [", ".join(r[:a][(q > 0.5) & ~never]) for q in G[:, :a]]
+        out["gap_car"] = put(G[:, a:], r[a:], 0.5)
+        return out
+
+    def trust(self, data=None):
+        """One row per trip: trust = high, medium or low, and the reason in plain words.
+        It says how well the trip fits what the model has learned from. It is not a measured error of the split."""
+        self._ready()
+        if "trust" not in self.train_:
+            raise RuntimeError("this model was saved by an older version; call fit() again")
+        e = self.explain(data)
+        t = self.train_["trust"] if data is None else self._doubts(self._read(data))
+        cut = lambda s: s if len(s) <= 60 else s[:57] + "..."
+        rows = []
+        for r, wait in zip(t.itertuples(), (e.waiting / e.litres if "waiting" in e else np.zeros(len(e)))):
+            low, mid = [], []
+            if r.km < 1:
+                low.append("very short trip (under 1 km)")
+            elif r.km < 2:
+                mid.append("short trip (under 2 km)")
+            if r.odd_road:
+                low.append(f"conditions the model has not seen: {cut(r.odd_road)}")
+            if r.odd_car:
+                low.append(f"car unlike the others: {cut(r.odd_car)}")
+            if r.gap_car:
+                mid.append(f"car facts missing: {cut(r.gap_car)}")
+            if r.gap_road:
+                mid.append(f"road data missing: {cut(r.gap_road)}")
+            if getattr(r, "new_road", 0) > 0.5:
+                mid.append(f"{100 * r.new_road:.0f}% of the way is on roads no other car has driven")
+            if wait > 0.3 and r.km < 5:
+                mid.append("a long wait on a short trip: the waiting part can be too large")
+            rows.append((r.trip, "low" if low or len(mid) > 1 else "medium" if mid else "high", "; ".join(low + mid)))
+        return pd.DataFrame(rows, columns=["trip", "trust", "reason"])
+
+    # ---------- values for managers ----------
+    def value(self, price=None, fuel="petrol", data=None):
+        """The split in units a manager uses. Returns (trips, cars), those with the most fuel above usual driving first.
+        price: money per litre. fuel: "petrol", "diesel", or your own number of kg CO2 per litre (exhaust only).
+        above_usual_litres is the fuel that went with driving harder and waiting longer than usual on the same roads, without likely jams.
+        It shows where to look first. It is not a forecast of savings."""
+        co2 = CO2[fuel] if fuel in CO2 else float(fuel)
+        e = self.explain(data)
+        t = e[["trip", "car", "km", "litres"]].copy()
+        t["litres_per_100km"], t["needed_per_100km"] = 100 * e.litres / e.km, 100 * e.expected / e.km
+        t["above_usual_litres"] = e.driving - (e.jam if "jam" in e else 0)
+        if "waiting" in e:
+            t["of_this_waiting"] = e.waiting
+        if "jam" in e:
+            t["jam_litres"] = e.jam
+        c = t.groupby("car").agg(trips=("trip", "size"), **{k: (k, "sum") for k in t.columns[2:] if not k.endswith("100km")})
+        c.insert(3, "litres_per_100km", 100 * c.litres / c.km)
+        c.insert(4, "needed_per_100km", 100 * e.expected.groupby(e.car).sum() / c.km)
+        for f in (t, c):
+            f["co2_kg"], f["above_usual_co2_kg"] = co2 * f.litres, co2 * f.above_usual_litres
+            if price is not None:
+                f["cost"], f["above_usual_cost"] = price * f.litres, price * f.above_usual_litres
+        by = lambda f: f.sort_values("above_usual_litres", ascending=False).reset_index(drop=True)
+        return by(t), by(c.reset_index())
+
+    def report(self, path, title="Fleet fuel report", data=None, check=None, price=None, currency="", fuel="petrol", problems=None):
+        """Write a one-page HTML summary for a fleet manager. data: optional new trips; the trust line always comes from the training fleet.
+        price and currency: show money next to litres. problems: the table of check_data(), to mention it on the page."""
         from .report import write_report
         self._ready()
-        return write_report(self, path, title, data, check)
+        return write_report(self, path, title, data, check, price=price, currency=currency, fuel=fuel, problems=problems)
 
     def missing_facts(self, data):
         """Cars for which a road column or a car fact was never recorded: their split is less certain."""

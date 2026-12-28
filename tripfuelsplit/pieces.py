@@ -19,6 +19,8 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
       coast     share of time slowing gently
       cruise    share of time at a steady speed above 20 km/h
       wait_minutes  minutes per km below 5 km/h with the engine running; name it in `waiting`
+      pace, moving_pace, stops   minutes per km, minutes per km above 5 km/h, and number of stops of 3 seconds or more. Together with
+                `piece` they are the four columns for `jams`. A stop of 3 minutes or more is not a jam and is left out of them
       revs      engine turns per km, only when rpm is given; revs_moving and revs_waiting are its two parts.
                 Use either revs, or revs_moving with revs_waiting (then leave out wait_minutes)
     `place` is the map square (default: as long as a piece) and the direction of travel, only when lat and lon are given.
@@ -48,6 +50,12 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
         part["revs"] = d.rpm * dt / 60
         part["wait_minutes"] = part.wait_minutes.where(d.rpm > 0, 0.0)          # engine off is not waiting with the engine running
         part["revs_moving"], part["revs_waiting"] = part.revs.where(moving, 0.0), part.revs.where(~moving, 0.0)
+    still = ~moving
+    stop = (still & ~(still.shift(fill_value=False) & ~new)).cumsum().where(still)          # one number per stop
+    length = dt.groupby(stop).transform("sum")
+    long = still & (length >= 180)
+    part["_time"], part["_moving"] = dt.where(~long, 0) / 60, dt.where(moving, 0) / 60
+    part["stops"] = (still & ~long & (length >= 3) & ~stop.duplicated()).astype(int)
     key = ["trip", "piece"]
     out = part.groupby(key, sort=False).sum(min_count=1)
     keep = [c for c in d.columns if c not in need | {"lat", "lon", "rpm"} and pd.api.types.is_numeric_dtype(d[c])]
@@ -65,6 +73,8 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
         out["place"] = (np.floor(mid.lat / size).astype(int).astype(str) + "_" + np.floor(mid.lon * shrink / size).astype(int).astype(str)
                         + "_" + way.map({0: "N", 1: "E", 2: "S", 3: "W"}))
     out = out[(out.km > 0.05) & (out.litres > 0)].copy()
+    out["moving_pace"] = out.pop("_moving").clip(lower=1e-3) / out.km
+    out["pace"] = np.maximum(out.pop("_time") / out.km, out.moving_pace)
     for c in ["power", "braking", "launch", "speed_sq", "wait_minutes"] + (["revs", "revs_moving", "revs_waiting"] if "revs" in out else []):
         out[c] /= out.km
     for c in ["coast", "cruise"]:

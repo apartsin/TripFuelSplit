@@ -7,6 +7,7 @@ TripFuelSplit splits the fuel of every trip into three parts, with models traine
 - **What the trip needed** (Model A): the fuel to expect from the road, the traffic, the weather and the car. Model A also learns how people usually drive on such a road.
 - **How it was driven** (Model B): the extra or saved fuel from driving differently from the usual on that road.
   If you name a waiting column, this part is shown in two: **waiting** longer than usual at that place, and **driving while moving**.
+  If you also name four time and stop columns, **likely traffic jams** are shown apart.
 - **What is left**: fuel that neither model explains. Large and repeated leftovers are listed for a human to look at.
 
 Every car is judged by a model that never saw that car.
@@ -33,23 +34,45 @@ One row per road piece (about 500 m works well):
 | road columns | what the driver cannot change: slope, speed limit, traffic, temperature, hour |
 | car facts | engine size, weight and so on |
 | driving columns | how the piece was driven: power, braking, steady speed and so on |
+| `pace`, `moving_pace`, `stops`, `piece` (optional) | minutes per km, minutes per km while moving, number of stops, running number of the piece in the trip; needed to show likely jams |
 | `place` (optional) | name of the road stretch and direction, so the model can learn from other cars on it |
 
-No table yet? `make_pieces` builds one from second-by-second records (trip, car, time, speed, fuel rate, and optionally position and engine speed) and computes the driving columns.
+No table yet? `make_pieces` builds one from second-by-second records (trip, car, time, speed, fuel rate, and optionally position and engine speed) and computes the driving columns and the four columns for jams.
+
+## Check your data first
+
+```
+tripfuelsplit checkdata pieces.csv --when start_time --weather temperature --thermometer car_temperature
+```
+
+or `check_data(table, when=..., weather=..., thermometer=...)` in Python. It takes raw records or road pieces and lists each problem with examples and what to do:
+
+- impossible speeds, fuel rates or fuel per km;
+- breaks in the record, position jumps, a position that stands still while the car moves;
+- the same trip twice, or one trip number used by two cars;
+- cars that seem to use other units, such as miles or gallons;
+- shifted dates: the quiet days are not the weekend, the quiet hours are not at night, or the car's own thermometer fits the weather of another day.
+
+The date checks need at least 200 trips over 28 days. An empty list means that none of these checks fired, not that the data are perfect.
 
 ## Use
 
 ```python
-from tripfuelsplit import TripFuelSplit
+from tripfuelsplit import TripFuelSplit, check_data
+
+print(check_data(pieces))
 
 m = TripFuelSplit(road=["slope", "speed_limit", "temperature"],
               driving=["power", "braking", "cruise", "wait_minutes"],
               waiting=["wait_minutes"],
               car_facts=["engine_litres", "weight"],
-              place="place").fit(pieces)
+              place="place",
+              jams=["pace", "moving_pace", "stops", "piece"]).fit(pieces)
 
 m.check()        # how much is explained on unseen cars, next to simpler methods
-m.explain()      # one row per trip: expected + driving + unexplained litres; driving = waiting + moving
+m.explain()      # one row per trip: expected + driving + unexplained litres; driving = waiting + moving + jam
+m.trust()        # high, medium or low per trip, with the reason
+m.value(price=1.8, fuel="petrol")   # litres per 100 km, CO2 and money; trips and cars with the most fuel above usual driving first
 m.habits()       # usual driving cost of each car or driver, with a range
 m.outliers()     # trips and cars for review
 m.explain(new)   # the same for new trips
@@ -60,14 +83,16 @@ m.save("fleet.pkl")
 Or from the command line, with the same names in a JSON file:
 
 ```
-tripfuelsplit report pieces.csv --config config.json --out results --title "Our fleet, May"
+tripfuelsplit report pieces.csv --config config.json --out results --title "Our fleet, May" --price 1.8 --currency EUR
 ```
 
 This writes all tables and `report.html`, one page to read, print or save as PDF. It shows
 
 - why the thirstiest tenth of trips used more fuel than usual for their car, and which trips these were;
 - which cars are usually driven in a costly way, with a range;
+- which cars have the most fuel above usual driving, in litres, CO2 and money;
 - which cars and trips a person should look at;
+- how many trips fit what the model has learned from, and what the data check found;
 - whether to trust the split. If the simple average does as well on your data, the page says not to act on it.
 
 `TripFuelSplit(..., model="catboost")` uses CatBoost in place of the built-in trees; install it with `pip install catboost`.
@@ -84,6 +109,9 @@ This writes all tables and `report.html`, one page to read, print or save as PDF
 - **Engine turns per km are partly the gearbox.** They explain a lot of fuel within one car, but they can blame a driver for the car's gearing when cars are compared.
 - **"Driving" means how the trip was driven, not why.** Load, wind or a trailer that you did not record can look like driving or end up in the leftover.
 - **Waiting is not always the driver's choice.** A red light, a jam and a parked car with the engine running look the same here. On a very short trip with one long stop the waiting part can come out too large.
+- **A likely jam is a sign, not a proof.** A piece is marked when it took at least 1.5 times the usual time there (1.25 times while moving), and the car also stopped at two or more places or the piece before or after was as slow. A jam that comes every day at that place and hour counts as usual.
+- **`trust()` says how well a trip fits what the model has learned from.** Low: under 1 km, conditions outside the training data, or two smaller doubts together. It is not a measured error of the trip. On the 13,108 trips of our paper the median error was 7% for high, 10% for medium and 14% for low trust. Missing or unusual car facts matter when cars are compared, hardly for trips of one car.
+- **`value()` shows where to look first, not what you will save.** Some trips always lie above the usual. CO2 is from the exhaust only: 2.35 kg per litre of petrol and 2.69 of diesel; give your own number for other fuels.
 - **`outliers()` gives suggestions, not confirmed faults.** A car is listed only if it stands out in both halves of its trips.
 - **`missing_facts()`** lists cars whose facts were never recorded; their split is less certain.
 - Open saved models only if you made them yourself.

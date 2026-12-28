@@ -2,6 +2,7 @@
 from .model import TripFuelSplit
 from .pieces import make_pieces
 from .demo import make_demo
+from .checks import check_data
 
-__all__ = ["TripFuelSplit", "make_pieces", "make_demo"]
-__version__ = "0.3.0"
+__all__ = ["TripFuelSplit", "make_pieces", "make_demo", "check_data"]
+__version__ = "0.4.0"

@@ -4,10 +4,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tripfuelsplit import TripFuelSplit, make_demo, make_pieces
+from tripfuelsplit import TripFuelSplit, check_data, make_demo, make_pieces
 from tripfuelsplit.cli import main
 from tripfuelsplit.report import why_thirsty
-from tripfuelsplit.demo import CAR, COST, DRIVING, ROAD, WAIT
+from tripfuelsplit.demo import CAR, COST, DRIVING, JAMS, ROAD, WAIT
 
 
 @pytest.fixture(scope="module")
@@ -212,5 +212,149 @@ def test_command_line(tmp_path):
     d.to_csv(tmp_path / "pieces.csv", index=False)
     (tmp_path / "c.json").write_text(json.dumps(dict(road=ROAD, driving=DRIVING, car_facts=CAR, place="place")))
     main(["report", str(tmp_path / "pieces.csv"), "--config", str(tmp_path / "c.json"), "--out", str(tmp_path / "out")])
-    assert {p.name for p in (tmp_path / "out").iterdir()} == {"trips.csv", "habits.csv", "review_trips.csv", "review_cars.csv", "check.csv", "missing_facts.csv", "model.pkl", "report.html"}
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {"trips.csv", "habits.csv", "review_trips.csv", "review_cars.csv", "check.csv", "missing_facts.csv", "model.pkl", "report.html", "data_check.csv", "value_trips.csv", "value_cars.csv"}
     assert len(pd.read_csv(tmp_path / "out" / "trips.csv")) == 160
+    main(["checkdata", str(tmp_path / "pieces.csv"), "--out", str(tmp_path / "p.csv")])
+    assert (tmp_path / "p.csv").exists()
+
+
+# ---------- likely traffic jams ----------
+@pytest.fixture(scope="module")
+def jam_fleet():
+    d, truth = make_demo(cars=40, trips=24, pieces=12, places=200, seed=1, waiting=True, jams=True)
+    return d, truth, TripFuelSplit(ROAD, DRIVING + [WAIT], CAR, waiting=[WAIT], place="place", jams=JAMS).fit(d)
+
+
+def test_planted_jams_are_found(jam_fleet):
+    _, truth, m = jam_fleet
+    e = m.explain().set_index("trip")
+    t = truth.loc[e.index]
+    assert np.allclose(e.waiting + e.moving + e.jam, e.driving) and np.allclose(e.expected + e.driving + e.unexplained, e.litres)
+    assert np.allclose(e[[f"driving_{c}" for c in m.driving]].sum(axis=1), e.driving)
+    real, marked = t.jam > 0, e.jam_km > 0
+    assert (marked & real).sum() > 0.9 * real.sum() and (marked & ~real).sum() < 0.1 * real.sum()
+    assert (e.jam[~marked] == 0).all()
+    assert 0.8 < e.jam[real].sum() / t.jam[real].sum() < 1.3
+    assert np.corrcoef(e.moving / e.litres, t.moving / t.litres)[0, 1] > 0.9
+
+
+def test_a_fleet_without_jams_gets_almost_no_marks():
+    d, _ = make_demo(cars=20, trips=10, pieces=10, places=100, seed=2, jams=True)
+    d["moving_pace"] = 60 / (0.7 * d.speed_limit) * np.exp(np.random.default_rng(0).normal(0, 0.08, len(d)))
+    d["stops"], d["pace"] = 0, d.moving_pace
+    e = TripFuelSplit(ROAD, DRIVING, CAR, place="place", jams=JAMS).fit(d).explain()
+    assert (e.jam_km > 0).mean() < 0.01
+
+
+def test_jam_columns_are_checked(jam_fleet):
+    d = jam_fleet[0]
+    m = TripFuelSplit(ROAD, DRIVING, CAR, jams=JAMS)
+    with pytest.raises(ValueError, match="pace above 0"):
+        m.fit(d.assign(pace=0))
+    with pytest.raises(ValueError, match="twice"):
+        m.fit(d.assign(piece=0))
+    with pytest.raises(ValueError, match="four"):
+        TripFuelSplit(ROAD, DRIVING, jams=["pace"])
+
+
+def test_pieces_count_stops_and_time():
+    speed = np.r_[np.full(100, 36.0), np.zeros(10), np.full(50, 36.0), np.zeros(200), np.full(101, 36.0)]
+    x = make_pieces(pd.DataFrame({"trip": 1, "car": "a", "time": np.arange(len(speed)), "speed": speed, "litres_per_hour": 1.0}), metres=5000)
+    assert x.stops[0] == 1                                           # the stop of 200 s is a long stop, not a jam
+    assert np.isclose(x.moving_pace[0] * x.km[0], 250 / 60, atol=0.1) and np.isclose(x.pace[0] * x.km[0], 260 / 60, atol=0.1)
+
+
+# ---------- trust ----------
+def test_trust_gives_reasons(fleet):
+    d, _, m = fleet
+    t = m.trust()
+    assert (t.trust == "high").mean() > 0.8 and ((t.reason == "") == (t.trust == "high")).all()
+    one = d[d.trip == 100]
+    new = pd.concat([one.assign(trip="usual"), one.assign(trip="hot", temperature=70), one.assign(trip="truck", weight=9000), one.assign(trip="unknown", engine_litres=np.nan),
+                     one.assign(trip="road", place=-1), one.head(1).assign(trip="short"), one.assign(trip="two", place=-1, weight=np.nan)])
+    q = m.trust(new).set_index("trip")
+    assert q.trust.to_dict() == {"usual": "high", "hot": "low", "truck": "low", "unknown": "medium", "road": "medium", "short": "low", "two": "low"}
+    for k, w in (("hot", "temperature"), ("truck", "weight"), ("unknown", "engine_litres"), ("road", "no other car"), ("short", "very short")):
+        assert w in q.reason[k]
+
+
+# ---------- values ----------
+def test_values_add_up(jam_fleet):
+    m = jam_fleet[2]
+    e, (t, c) = m.explain().set_index("trip"), m.value(price=2.0, fuel="diesel")
+    x = t.set_index("trip").loc[e.index]
+    assert np.allclose(x.above_usual_litres, e.driving - e.jam) and np.allclose(x.cost, 2 * e.litres) and np.allclose(x.co2_kg, 2.69 * e.litres)
+    assert np.allclose(x.litres_per_100km, 100 * e.litres / e.km)
+    for k in ("litres", "above_usual_litres", "above_usual_cost", "co2_kg", "km"):
+        assert np.isclose(t[k].sum(), c[k].sum())
+    assert t.above_usual_litres.is_monotonic_decreasing and c.above_usual_litres.is_monotonic_decreasing
+    assert "cost" not in m.value()[0] and np.allclose(m.value(fuel=1.0)[0].co2_kg, m.value(fuel=1.0)[0].litres)
+
+
+def test_report_shows_the_new_parts(jam_fleet, tmp_path):
+    page = read(jam_fleet[2].report(tmp_path / "r.html", price=1.8, currency="EUR", problems=check_data(jam_fleet[0])))
+    for w in ("Likely traffic jams", "high trust", "EUR ", "tonnes of CO", "Above usual, litres", "data check found 0"):
+        assert w in page, w
+    assert "nan" not in page
+
+
+# ---------- data check ----------
+def diary(shift=0, hours=0):
+    """Trips of 12 commuting cars over 10 weeks, with fewer trips at weekends; weather from a service, joined by the written date."""
+    r = np.random.default_rng(4)
+    days = pd.date_range("2024-01-01", periods=80)                     # a Monday
+    temp = pd.Series(np.cumsum(r.normal(0, 3, 80)), days)
+    rows = []
+    for day in days[4:74]:
+        for car in range(12):
+            for h in ([7, 8, 16, 17, 12] if day.dayofweek < 5 else [11, 15]):
+                if r.random() < 0.8:
+                    rows.append((car, day + pd.Timedelta(f"{h}h") + pd.Timedelta(f"{r.integers(60)}min"), temp[day] + 1.5 + r.normal(0, 1)))
+    d = pd.DataFrame(rows, columns=["car", "when", "thermometer"])
+    d["when"] += pd.Timedelta(f"{shift}D") + pd.Timedelta(f"{hours}h")
+    d["weather"] = temp.reindex(d.when.dt.normalize()).to_numpy()
+    return d.assign(trip=np.arange(len(d)), km=r.uniform(3, 9, len(d)), litres=lambda x: x.km * 0.08 * r.uniform(0.8, 1.2, len(x)))
+
+
+def found(d, **k):
+    return " | ".join(check_data(d, **k).problem)
+
+
+def test_shifted_dates_are_found():
+    how = dict(when="when", weather="weather", thermometer="thermometer")
+    assert found(diary(), **how) == ""
+    for shift in (2, -1):
+        text = found(diary(shift), **how)
+        assert "not Saturday and Sunday" in text and f"weather of {abs(shift)} day(s) {'earlier' if shift > 0 else 'later'}" in text, text
+    assert "not at night" in found(diary(hours=12), when="when")
+
+
+def test_problems_in_pieces_are_found(fleet):
+    d = diary()
+    assert found(d) == "" and found(fleet[0]) == ""
+    two = pd.DataFrame({"trip": [1, 1, 2, 2], "car": "a", "km": 0.5, "litres": [0.03, 0.05, 0.04, 0.04]})
+    assert found(two) == ""                                             # equal totals, different trips
+    twice = pd.concat([d, d[d.trip == 5].assign(trip=9999)])
+    gallons = d.assign(litres=np.where(d.car == 3, d.litres / 3.785, d.litres))
+    for bad, word in ((d.assign(km=-1.0), "zero or negative"), (d.assign(trip=0), "shared by two cars"), (twice, "appears twice"),
+                      (d.assign(litres=np.where(d.trip == 5, 90, d.litres)), "impossible fuel use"), (gallons, "a car uses over 3 times")):
+        assert word in found(bad), word
+    assert set(check_data(gallons).examples[0].split(", ")) <= set(map(str, d.trip[d.car == 3]))
+
+
+def test_problems_in_raw_records_are_found():
+    def trip(k, car, v=50.0):
+        t = np.arange(300)
+        return pd.DataFrame({"trip": k, "car": car, "time": t, "speed": v, "litres_per_hour": 4.0 + k / 10, "lat": 40 + t * v / 3.6 / 111195, "lon": 20.0})
+    d = pd.concat([trip(k, "ab"[k % 2]) for k in range(6)], ignore_index=True)
+    assert found(d) == ""
+
+    def change(col, rows, value):
+        x = d.copy()
+        x.loc[rows, col] = value
+        return x
+    for bad, word in ((change("speed", 5, 400), "impossible speed"), (change("litres_per_hour", 5, -1), "impossible fuel rate"), (change("lat", 100, 41.0), "position jumps"),
+                      (change("time", slice(100, 299), np.arange(200) + 160), "breaks of more than 10 seconds"), (change("time", 5, 4), "same time"),
+                      (change("lat", slice(0, 299), 40.0), "stands still"), (change("speed", 5, np.nan), "gaps in speed"),
+                      (d.assign(speed=np.where(d.car == "a", d.speed / 1.609, d.speed)), "miles per hour"), (d.iloc[::5], "slow records"), (d.iloc[::-1], "runs backwards")):
+        assert word in found(bad), (word, found(bad))
