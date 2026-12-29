@@ -154,6 +154,15 @@ This writes all tables and `report.html`, one page to read, print or save as PDF
 
 `TripFuelSplit(..., model="catboost")` uses CatBoost in place of the built-in trees; install it with `pip install catboost`.
 
+**Not sure how large the model should be? Let your fleet choose.** Few cars need a simple model; many cars can use a larger one:
+
+```python
+m = TripFuelSplit(road + ["temperature", "month"], driving, car_facts + ["built"], model="auto", extra=["temperature", "month", "built"]).fit(d)
+m.choices_        # what was chosen for each group of cars, and how well each size did
+```
+
+Four sizes are tried on training cars that are held back in turn, and the simplest that does about as well as the best is taken. The cars being judged play no part in the choice. Name in `extra` the facts that the two simpler sizes should leave out: in a small fleet, facts such as the year of build work like name tags of single cars. Fitting takes many times longer than with the default. On a busy computer it can be much faster with one thread: set `OMP_NUM_THREADS=1` before you start Python.
+
 ## Read `check()` first
 
 - "Expected + driving" should beat "average of the same road". If it does not, use the simple average.
@@ -174,6 +183,8 @@ This writes all tables and `report.html`, one page to read, print or save as PDF
 - Open saved models only if you made them yourself.
 
 ## Changes
+
+**0.8.0** New: `model="auto"` lets the training cars choose the size of the first model, and `extra` names the facts that the simpler sizes leave out. The default model has not changed.
 
 **0.7.0** Please update: `enrich` and `make_pieces` in 0.5.0 to 0.6.0 gave some wrong road and weather facts. Tables made with them should be built again.
 

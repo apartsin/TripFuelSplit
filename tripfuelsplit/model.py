@@ -9,10 +9,15 @@ import pandas as pd
 CO2 = {"petrol": 2.35, "diesel": 2.69}          # kg from the exhaust per litre burnt (US EPA: 8,887 and 10,180 g per US gallon)
 
 
-def _trees(seed):
+SIZES = {"small": (100, 8, 200, 20), "medium": (200, 31, 40, 5), "large": (600, 63, 40, 5)}          # rounds, leaves, pieces per leaf, penalty
+MENU = [("core facts, small", False, "small"), ("core facts, medium", False, "medium"), ("all facts, medium", True, "medium"), ("all facts, large", True, "large")]
+
+
+def _trees(seed, size="medium"):
     from sklearn.ensemble import HistGradientBoostingRegressor
-    return HistGradientBoostingRegressor(max_iter=200, max_leaf_nodes=31, min_samples_leaf=40, learning_rate=0.08,
-                                         l2_regularization=5, early_stopping=False, random_state=seed)
+    rounds, leaves, least, penalty = SIZES[size]
+    return HistGradientBoostingRegressor(max_iter=rounds, max_leaf_nodes=leaves, min_samples_leaf=least, learning_rate=0.08,
+                                         l2_regularization=penalty, early_stopping=False, random_state=seed)
 
 
 def _catboost(seed):
@@ -45,15 +50,18 @@ class TripFuelSplit:
              either stopped at two or more places, at least one more than usual, or the piece before or after was as slow. A mark is a sign of a jam, not a proof.
     optional: groups of road columns that some data have and others do not, such as [("traffic_vs_usual",), ("temperature", "rain")]. A missing
              column counts as a gap. In training, each group is blanked for `blank` of the trips, so that the model also learns to do without it.
-    model:   "trees" (default) or "catboost".
+    model:   "trees" (default), "catboost", or "auto": the training cars choose among four sizes, from few facts and small trees to all facts and
+             large trees. Each is tried on training cars held back in turn; the simplest that is about as good as the best is taken. See `choices_`.
+    extra:   for "auto": road columns and car facts that the simpler sizes leave out, such as weather, hour, month and year of build. In a small
+             fleet such facts work like name tags of single cars.
 
     Every car is judged by a model that never saw that car: cars are dealt into `folds` groups, and each group is
     predicted by the model trained on the others. A car that was not in the training data gets the mean of all models.
     """
 
-    def __init__(self, road, driving, car_facts=(), by_car=(), waiting=(), place=None, jams=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0, optional=(), blank=0.2):
-        if model not in ("trees", "catboost"):
-            raise ValueError("model must be 'trees' or 'catboost'")
+    def __init__(self, road, driving, car_facts=(), by_car=(), waiting=(), place=None, jams=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0, optional=(), blank=0.2, extra=()):
+        if model not in ("trees", "catboost", "auto"):
+            raise ValueError("model must be 'trees', 'catboost' or 'auto'")
         self.road, self.driving, self.place = list(road), list(driving), place
         self.trip, self.car, self.km, self.litres = trip, car, km, litres
         self.model, self.folds, self.seed = model, int(folds), seed
@@ -64,6 +72,9 @@ class TripFuelSplit:
         self.optional, self.blank = [[g] if isinstance(g, str) else list(g) for g in optional], float(blank)
         if set(sum(self.optional, [])) - set(self.road):
             raise ValueError("optional may only name road columns")
+        self.extra = list(extra)
+        if set(self.extra) - set(self.road) - set(self.car_facts):
+            raise ValueError("extra may only name road columns and car facts")
         if not 0 <= self.blank < 1:
             raise ValueError("blank must be at least 0 and below 1")
         named = self.road + self.car_facts + self.driving
@@ -136,7 +147,7 @@ class TripFuelSplit:
         return dict(all=f.drop(columns="car").groupby("place").sum(), own=f.groupby(["place", "car"]).sum())
 
     def _inputs(self, d, table):
-        X = d[self.car_facts + self.road].to_numpy(float) if self.car_facts + self.road else np.empty((len(d), 0))
+        X = d[self.car_facts + self.road].to_numpy(float, copy=True) if self.car_facts + self.road else np.empty((len(d), 0))
         if table is None:
             return X
         a = table["all"].reindex(d[self.place]).to_numpy(float)
@@ -147,7 +158,7 @@ class TripFuelSplit:
         return np.column_stack([X, np.where(seen[:, None], s[:, :-1] / np.maximum(w, 1e-6)[:, None], np.nan), np.where(seen, w, 0)])
 
     # ---------- model A ----------
-    def _fit_a(self, d, T):
+    def _fit_a(self, d, T, option=None):
         table = self._place_table(d, T) if self.place else None
         X, w = self._inputs(d, table), d[self.km].to_numpy(float)
         if getattr(self, "optional", None) and self.blank:
@@ -156,10 +167,14 @@ class TripFuelSplit:
                 X[np.ix_((rng.random(len(names)) < self.blank)[ti], [at[c] for c in g])] = np.nan
         if X.shape[1] == len(self.car_facts):
             raise ValueError("give road columns, a place column, or both")
-        make = _trees if self.model == "trees" else _catboost
+        make, drop = _catboost if self.model == "catboost" else _trees, []
+        if option:
+            _, every, size = option
+            drop = [] if every else [(self.car_facts + self.road).index(c) for c in self.extra]
+            X[:, drop], make = 0.0, lambda seed: _trees(seed, size)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            return dict(table=table, models=[make(self.seed + j).fit(X[:, self._first(j):], t, sample_weight=w) for j, t in enumerate(T.T)])
+            return dict(table=table, drop=drop, models=[make(self.seed + j).fit(X[:, self._first(j):], t, sample_weight=w) for j, t in enumerate(T.T)])
 
     def _first(self, j):
         """Car facts are the first inputs; expected driving skips them unless the measure depends on the car."""
@@ -167,7 +182,42 @@ class TripFuelSplit:
 
     def _predict_a(self, m, d):
         X = self._inputs(d, m["table"])
+        if m.get("drop"):
+            X[:, m["drop"]] = 0.0
         return np.column_stack([k.predict(X[:, self._first(j):]) for j, k in enumerate(m["models"])])
+
+    def _choose(self, d, T, seed, groups=4, most=60000):
+        """The simplest entry of the menu that is about as good as the best on training cars held back in turn: at most one standard error
+        (over cars) worse. Judged by trips of the same car, expected + driving."""
+        r = np.random.default_rng(seed)
+        if len(d) > most:
+            n = d.groupby(self.trip).size()
+            n = n.iloc[r.permutation(len(n))]
+            q = d[self.trip].isin(n.index[n.cumsum() <= most]).to_numpy()
+            d, T = d[q].reset_index(drop=True), T[q]
+        size = d.groupby(self.car)[self.km].sum().sort_values()
+        f = pd.Series(np.concatenate([r.permutation(groups) for _ in range(-(-len(size) // groups))])[:len(size)], index=size.index)
+        fold, loss = d[self.car].map(f).to_numpy(), []
+        for option in MENU:
+            P = np.zeros(T.shape)
+            for k in range(groups):
+                q = fold != k
+                P[~q] = self._predict_a(self._fit_a(d[q].reset_index(drop=True), T[q], option), d[~q])
+            t, X, _ = self._trips(d, P)
+            w, e, g = t.km.to_numpy(), np.log(t.litres / t.expected).to_numpy(), t.car.map(f).to_numpy()
+            left = e.copy()
+            for k in range(groups):
+                left[g == k] -= X[g == k] @ self._fit_b(e[g != k], X[g != k], w[g != k], t.car[g != k])
+            c, names = pd.factorize(t.car)
+            loss.append(np.bincount(c, w * (left - _group_mean(left, w, c, len(names))[c]) ** 2, len(names)))
+        y = np.log(t.litres / t.km).to_numpy()
+        total = (w * (y - _group_mean(y, w, c, len(names))[c]) ** 2).sum()
+        best = min(loss, key=np.sum)
+        for i, x in enumerate(loss):
+            more = x - best
+            if more.sum() <= np.sqrt(len(more)) * more.std(ddof=1):
+                break
+        return i, [100 * (1 - x.sum() / total) for x in loss]
 
     def _expect(self, d):
         """Expected log fuel and driving of each row, from models that did not see the row's car."""
@@ -220,7 +270,16 @@ class TripFuelSplit:
         f = np.concatenate([r.permutation(self.folds) for _ in range(-(-len(size) // self.folds))])[:len(size)]
         self.fold_ = pd.Series(f, index=size.index)
         T, fold = self._targets(d), d[self.car].map(self.fold_).to_numpy()
-        self.models_ = [self._fit_a(d[fold != k].reset_index(drop=True), T[fold != k]) for k in range(self.folds)]
+        self.models_, rows = [], []
+        for k in range(self.folds):
+            a, b, option = d[fold != k].reset_index(drop=True), T[fold != k], None
+            if self.model == "auto":
+                i, scores = self._choose(a, b, self.seed + 1000 + k)
+                option = MENU[i]
+                rows.append([option[0], *scores])
+            self.models_.append(self._fit_a(a, b, option))
+        if rows:                                                   # percent explained on training cars held back; one row per group of cars
+            self.choices_ = pd.DataFrame(rows, columns=["chosen"] + [m[0] for m in MENU]).round(1)
         P = self._expect(d)
         t, X, raw = self._trips(d, P)
         w, y = t.km.to_numpy(), np.log(t.litres / t.expected).to_numpy()
