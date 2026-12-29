@@ -96,6 +96,10 @@ d = add_traffic(d, counts, points, "Europe/Berlin", when="utc", lat="lat", lon="
 TripFuelSplit(road=[..., "traffic_vs_usual", "temperature", "rain"], ..., optional=["traffic_vs_usual", ("temperature", "rain")])
 ```
 
+## Ready-made trips from two countries
+
+The folder [data](data) holds 16,255 real trips by 243 cars in the United States and Germany, already enriched with this tool, with a script that runs the default model on them.
+
 ## Check your data first
 
 ```
