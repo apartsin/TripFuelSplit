@@ -66,6 +66,10 @@ It finds the road of every record and adds
 
 It works wherever these free sources have data. Only map areas, station numbers and years are sent to them, never a position or a trip. The downloads stay in a folder and are used again.
 
+**Car facts.** `add_car_facts(records, specs)` (or `--cars specs.csv`) fills in cylinders, turbo, weight and power from a table of engines that you provide (make, model, engine_cc, and optionally year_from and year_to). Where two engines of the same size disagree, the fact stays empty; it is never guessed.
+
+**Is it really a petrol car?** `cylinder_filling(records)` shows how full the cylinders are at rest and when slowing down, from air flow, engine speed and engine size: about 0.2 for petrol, 0.5 or more for diesels. `check_data` warns about such trips when the records hold `rpm` and `engine_cc`. Among 2,208 trips labelled petrol in the German enviroCar data it found 19 that breathe like a diesel; among 12,122 US trips of the Vehicle Energy Dataset, none.
+
 **How good is it?** On 80 trips (536 km) around Ann Arbor, against the published road facts of the extended Vehicle Energy Dataset: the road was found for 99% of the distance; the speed limit was the same on 95% of the distance where both know it; the slope of 500 m pieces agreed closely (correlation 0.99). Of the stops in mid-trip, 76% were within 60 m of a signal or stop sign found by the tool, against 23% of random places on the same trips. On 20 trips (248 km) around Mönchengladbach, Germany, the road was found for 99.8% of the distance and a speed limit for 89%.
 
 **Limits.** Today's map is used for old trips. OpenStreetMap does not know every speed limit; those stay empty. Slopes on bridges and in tunnels are wrong, since the heights are those of the ground. The hourly station files used here end in August 2025; for later trips the weather columns stay empty.

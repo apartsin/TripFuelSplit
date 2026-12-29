@@ -5,6 +5,24 @@ import pandas as pd
 COLUMNS = ["level", "problem", "rows", "trips", "cars", "examples", "what_to_do"]
 
 
+DIESEL = 0.475          # middle of the empty gap between 12,122 petrol trips in the US (none above 0.45) and 19 odd trips in Germany (0.50 to 0.90)
+
+
+def cylinder_filling(points, trip="trip"):
+    """How full the cylinders are when the car stands or slows down, one number per trip (middle value; empty with fewer than 5 such records).
+
+    points: trip, time (s), speed (km/h), rpm, engine_cc (engine size in cm3) and air (g/s) or litres_per_hour, which is turned back into air
+    with the petrol formula. About 0.2 for petrol engines, 0.5 or more for diesels, which have no throttle.
+    """
+    d = points.sort_values([trip, "time"], kind="stable")
+    v, rpm = d.speed.astype(float), d.rpm.astype(float)
+    air = d.air.astype(float) if "air" in d else d.litres_per_hour.astype(float) * 14.7 * 745 / 3600
+    slowing = v.groupby(d[trip]).shift(-1) - v < -4
+    use = (rpm > 500) & (d.engine_cc > 0) & (((v < 2) & (rpm < 1200)) | ((v > 20) & slowing))
+    full = (air / (rpm * d.engine_cc * 1e-5))[use].groupby(d[trip][use])
+    return full.median().where(full.size() >= 5).rename("cylinder_filling")
+
+
 def _far(a, b, c, d):
     """Metres between two positions given in degrees."""
     x = np.radians(d - b) * np.cos(np.radians((a + c) / 2))
@@ -50,6 +68,9 @@ def check_data(data, when=None, weather=None, thermometer=None, trip="trip", car
     out.add("error", "a trip number is shared by two cars", d.groupby(trip)[car].transform("nunique") > 1, "make trip numbers unique")
     per_trip = _points(d, out, trip, car) if points else _pieces(d, out, trip, car, km, litres)
     _repeated(d, out, per_trip, trip, car)
+    if points and {"rpm", "engine_cc"} <= set(d.columns):
+        f = cylinder_filling(d, trip)
+        out.add("warning", "the engine breathes like a diesel", d[trip].isin(f.index[f > DIESEL]), "a petrol engine is about 0.2 full at rest, a diesel 0.5 or more; check the fuel type and engine size, since fuel worked out from air flow with the petrol formula is far too high for a diesel")
     _units(d, out, per_trip, trip, car)
     if when:
         _dates(d, out, when, weather, thermometer, trip)

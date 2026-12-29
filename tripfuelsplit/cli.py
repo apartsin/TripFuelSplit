@@ -10,6 +10,7 @@ from .demo import CAR, DRIVING, JAMS, ROAD, WAIT, make_demo
 from .facts import COUNTS, enrich
 from .model import TripFuelSplit
 from .pieces import make_pieces
+from .vehicle import add_car_facts
 
 
 def report(data, config, out, title="Fleet fuel report", price=None, currency="", fuel="petrol", dates={}):
@@ -55,6 +56,7 @@ def main(argv=None):
     n = s.add_parser("enrich", help="add road, slope and weather facts to raw records and cut them into road pieces")
     n.add_argument("data"), n.add_argument("--out", required=True, help="CSV file for the road pieces"), n.add_argument("--when", help="column with UTC date and time; without it no weather is added")
     n.add_argument("--timezone", help="for example Europe/Berlin; adds local hour, weekend and month"), n.add_argument("--metres", type=float, default=500), n.add_argument("--sources", default="tripfuelsplit_sources", help="folder that keeps the downloaded maps, heights and weather")
+    n.add_argument("--cars", help="CSV file with car facts (make, model, engine_cc, and cylinders, turbo, weight_kg or power_kw); the records then need make, model and engine_cc")
     n.add_argument("--records", help="also write the enriched records to this CSV file")
     a = p.parse_args(argv)
     dates = {k: getattr(a, k) for k in ("when", "weather", "thermometer") if getattr(a, k, None)}
@@ -66,7 +68,10 @@ def main(argv=None):
         if a.out:
             t.to_csv(a.out, index=False)
     elif a.cmd == "enrich":
-        d = enrich(pd.read_csv(a.data), a.sources, a.when, a.timezone, weather_facts=bool(a.when))
+        raw = pd.read_csv(a.data)
+        if a.cars:
+            raw = add_car_facts(raw, pd.read_csv(a.cars))
+        d = enrich(raw, a.sources, a.when, a.timezone, weather_facts=bool(a.when))
         if a.records:
             d.to_csv(a.records, index=False)
         t = make_pieces(d, a.metres, counts=COUNTS)
