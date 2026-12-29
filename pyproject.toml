@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tripfuelsplit"
-version = "0.6.0"
+version = "0.7.0"
 description = "Split each trip's fuel into what the trip needed, how it was driven, and what is left, with models trained on your own fleet"
 readme = "README.md"
 requires-python = ">=3.9"

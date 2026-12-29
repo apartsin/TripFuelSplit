@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from tripfuelsplit import facts as e
-from tripfuelsplit import make_pieces
+from tripfuelsplit import add_traffic, make_pieces
 
 LAT, LON = 51.025, 6.02                     # inside one road map tile
 C = np.cos(np.radians(LAT))
@@ -22,7 +22,7 @@ def way(i, nodes, **tags):
 def folder(tmp_path, monkeypatch):
     """A main road to the east (50 km/h, then 35 mph), a parallel service road 25 m north of it, and one cross street with its own signal."""
     monkeypatch.setattr(e, "_get", lambda *a, **k: pytest.fail("a test must not use the network"))
-    ways = [way(1, [(10, 0, 0), (14, 280, 0), (11, 300, 0), (12, 600, 0)], highway="primary", maxspeed="50", lanes="2"),
+    ways = [way(1, [(10, 0, 0), (14, 280, 0), (11, 300, 0), (12, 600, 0)], highway="primary", maxspeed="50", lanes="2", ref="B 54;B 235"),
             way(2, [(12, 600, 0), (13, 1200, 0)], highway="primary", maxspeed="35 mph"),
             way(3, [(20, 0, 25), (21, 1200, 25)], highway="service"),
             way(4, [(30, 300, -200), (31, 300, -12), (11, 300, 0), (32, 300, 200)], highway="residential", maxspeed="30")]
@@ -91,7 +91,7 @@ def test_pieces_count_signals_per_km(folder):
 
 
 def test_limit_text():
-    assert [e.limit_kmh(t) for t in ("50", "none", "DE:urban", "50; 30", "signals", None)] == [50, 130, 50, 50, None, None]
+    assert [e.limit_kmh(t) for t in ("50", "none", "DE:urban", "50; 30", "signals", None, "DE:zone:30", "DE:30")] == [50, 130, 50, 50, None, None, 30, 30]
     assert np.isclose(e.limit_kmh("35 mph"), 56.327)
 
 
@@ -118,3 +118,86 @@ def test_weather_over_new_year(folder):
                 f.write(head + "".join(row.format(*r) for r in t))
     w = e.weather(LAT, LON, "2016-12-31 23:00", "2017-01-01 01:00", folder)
     assert w.temperature.tolist() == [3, 4, 6]
+
+
+def test_slope_leaves_a_bridge_empty():
+    x = np.arange(0, 6000.0, 20)
+    s = e._slope(np.where((x > 2500) & (x < 3500), 100.0, 250.0), x)      # a flat bridge over a valley 150 m deep
+    assert np.nanmax(np.abs(s)) <= 12 and np.isnan(s).any() and np.allclose(s[x < 1900], 0) and np.allclose(s[x > 4100], 0)
+    assert np.allclose(e._slope(x * .03, x)[50:-50], 3)
+
+
+def _station_file(rows):
+    return ("DATE,TMP,WND,VIS,AA1\n" + "".join(f'{t:%Y-%m-%dT%H:%M:%S},"+0100,1","090,1,N,0050,1","010000,1,N,1",{a}\n' for t, a in rows)).encode()
+
+
+def test_no_rain_entry_is_dry_only_where_rain_is_sent():
+    t = pd.date_range("2016-01-01", periods=1000, freq="h")
+    six = e._hourly(_station_file([(x, '"06,0012,9,1"' if k % 6 == 0 else "") for k, x in enumerate(t)]))
+    one = e._hourly(_station_file([(x, '"01,0012,9,1"' if k % 20 == 0 else "") for k, x in enumerate(t)]))
+    assert six.rain.isna().all() and (one.rain == 0).sum() == 950 and (one.rain == 1.2).sum() == 50
+
+
+def test_short_roads_between_two_records_are_not_jumped_over(tmp_path):
+    ways = [way(k, [(k, 100 * k, 0), (k + 1, 100 * k + 100, 0)], highway="primary") for k in range(1, 21)]
+    marks = [dict(type="node", id=k, tags=dict(highway="traffic_signals")) for k in range(2, 21)]
+    (tmp_path / "roads").mkdir()
+    y, x = int(np.floor(LAT / e.TILE)), int(np.floor(LON / e.TILE))
+    for a in (y - 1, y, y + 1):
+        for b in (x - 1, x, x + 1):
+            (tmp_path / f"roads/{a}_{b}.json.gz").write_bytes(gzip.compress(json.dumps(dict(elements=ways + marks if (a, b) == (y, x) else [])).encode()))
+    for step in (20, 139, 181):                                              # 5 seconds at 14, 100 and 130 km/h
+        m = np.arange(110, 2090, step, float)
+        p = pd.DataFrame(dict(trip="a", car="c", time=np.arange(len(m)) * 5.0, speed=step * .72, litres_per_hour=5., lat=LAT, lon=east(m)))
+        d = e.enrich(p, str(tmp_path), weather_facts=False, slope=False)
+        assert d.signals.sum() == sum(m[0] < 100 * k < m[-1] for k in range(2, 21))
+
+
+def test_facts_by_km_and_missing_fuel():
+    n = 400
+    d = pd.DataFrame(dict(trip="a", car="c", time=np.arange(n) * 1.0, speed=36.0, litres_per_hour=3.6, slope=1.0))
+    d.loc[10:310, ["speed", "slope"]] = [0.0, 4.0]                            # five minutes standing on a 4% slope
+    assert make_pieces(d, metres=5000).slope[0] < 1.1
+    full = make_pieces(d, metres=5000)
+    d.loc[5::3, "litres_per_hour"] = np.nan
+    with pytest.warns(UserWarning):
+        gaps = make_pieces(d, metres=5000)
+    assert np.isclose(gaps.litres[0], full.litres[0], rtol=.02) and np.isclose(gaps.km[0], full.km[0], rtol=.05)
+
+
+def test_from_records_to_traffic_by_road_number(folder):
+    """The road number found by enrich is the key for the counts; the second stretch has no number and so no count."""
+    d = e.enrich(drive(), folder, when="utc", weather_facts=False, slope=False)
+    x = (d.lon - LON) * e.M * C
+    assert (d.road[x < 560] == "B 54;B 235").all() and d.road[x > 640].isna().all()
+    counts = pd.DataFrame(dict(point=7, hour=pd.to_datetime(["2016-06-01 10:00"]), vehicles=500.0))             # 08:00 UTC is 10:00 in summer
+    points = pd.DataFrame(dict(point=[7], latitude=[LAT], longitude=[LON], road=["B54"]))
+    t = add_traffic(d, counts, points, "Europe/Berlin", lat="lat", lon="lon")
+    assert (t.vehicles_per_hour[x < 560] == 500).all() and t.vehicles_per_hour[x > 640].isna().all()
+    make_pieces(t, counts=e.COUNTS)
+
+
+def test_unknown_engine_speed_is_not_zero():
+    t = np.arange(0, 400.0)
+    d = pd.DataFrame(dict(trip=1, car=1, time=t, speed=36.0, litres_per_hour=3.0, rpm=2000.0))
+    d.loc[150:310, "rpm"] = np.nan
+    p = make_pieces(d)
+    assert np.allclose(p.revs.dropna(), 3333.3, rtol=.02) and p.revs.isna().any() and p.revs.notna().any()
+    d.loc[100:160, "speed"], d["rpm"] = 0.0, 800.0
+    full = make_pieces(d).wait_minutes.sum()
+    d.loc[100:160, "rpm"] = np.nan
+    assert np.isclose(make_pieces(d).wait_minutes.sum(), full) and full > 1
+    d.loc[100:160, "rpm"] = 0.0
+    assert make_pieces(d).wait_minutes.sum() == 0
+
+
+def test_one_lost_record_is_not_a_gap():
+    d = pd.DataFrame(dict(trip=1, car=1, time=np.arange(0, 1100, 5.5), speed=72.0, litres_per_hour=5.0))
+    km = make_pieces(d).km.sum()
+    assert np.isclose(make_pieces(d[d.index % 4 != 2]).km.sum(), km, rtol=.02)
+    assert make_pieces(d[(d.index < 50) | (d.index > 60)]).km.sum() < .97 * km                    # a minute without records is one
+
+
+@pytest.mark.parametrize("text", ["zone:30", "DE:zone:30", "DE:zone30", "30"])
+def test_zone_limits(text):
+    assert e.limit_kmh(text) == 30

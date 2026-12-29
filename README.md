@@ -70,11 +70,31 @@ It works wherever these free sources have data. Only map areas, station numbers 
 
 **Is it really a petrol car?** `cylinder_filling(records)` shows how full the cylinders are at rest and when slowing down, from air flow, engine speed and engine size: about 0.2 for petrol, 0.5 or more for diesels. `check_data` warns about such trips when the records hold `rpm` and `engine_cc`. Among 2,208 trips labelled petrol in the German enviroCar data it found 19 that breathe like a diesel; among 12,122 US trips of the Vehicle Energy Dataset, none.
 
-**How good is it?** On 80 trips (536 km) around Ann Arbor, against the published road facts of the extended Vehicle Energy Dataset: the road was found for 99% of the distance; the speed limit was the same on 95% of the distance where both know it; the slope of 500 m pieces agreed closely (correlation 0.99). Of the stops in mid-trip, 76% were within 60 m of a signal or stop sign found by the tool, against 23% of random places on the same trips. On 20 trips (248 km) around Mönchengladbach, Germany, the road was found for 99.8% of the distance and a speed limit for 89%.
+**How good is it?** On 80 trips (536 km) around Ann Arbor, against the published road facts of the extended Vehicle Energy Dataset: the road was found for 99% of the distance; the speed limit was the same on 95% of the distance where both know it; the slope of 500 m pieces agreed closely (correlation 0.99, measured before version 0.7.0 began to smooth slopes over 800 m). Of the stops in mid-trip, 76% were within 60 m of a signal or stop sign found by the tool, against 23% of random places on the same trips. On 20 trips (248 km) around Mönchengladbach, Germany, the road was found for 99.8% of the distance and a speed limit for 89%.
 
-**Limits.** Today's map is used for old trips. OpenStreetMap does not know every speed limit; those stay empty. Slopes on bridges and in tunnels are wrong, since the heights are those of the ground. The hourly station files used here end in August 2025; for later trips the weather columns stay empty.
+**Limits.** Today's map is used for old trips. OpenStreetMap does not know every speed limit; those stay empty. Slopes on bridges and in tunnels are uncertain, since the heights are those of the ground; slopes are smoothed over 800 m, and those steeper than 12% stay empty. Very few bus stops are found. Rain stays empty at stations that do not report it every hour. The hourly station files used here end in August 2025; for later trips the weather columns stay empty.
 
 **Credit the sources** when you share a table made this way: "© OpenStreetMap contributors" (a shared database made from it must use the same licence, ODbL), the terrain tiles on AWS with [their sources](https://github.com/tilezen/joerd/blob/master/docs/attribution.md), and NOAA for the weather.
+
+## Add traffic and holidays
+
+```python
+from tripfuelsplit import add_calendar, add_traffic, public_holidays, us_traffic
+
+d = add_calendar(d, "Europe/Berlin", when="utc", holidays=public_holidays("sources", "DE", [2016], "DE-NW"))
+d = add_traffic(d, counts, points, "Europe/Berlin", when="utc", lat="lat", lon="lon", road="road")
+```
+
+- `add_traffic` takes hourly vehicle counts from any road agency: a table with point, hour and vehicles, and one with the place and road number of each point. A record gets the nearest point on the same road within 10 km: vehicles per hour, share of trucks, and traffic compared with the usual for that point, weekday and hour. Where no point fits, the cell stays empty.
+- `us_traffic(folder, south, west, north, east)` loads the US government's hourly counts for a map area (2018 only). Its points have no road number, so use `add_traffic(..., road=None)`: this tells only whether the area was busier than usual. Many towns have no point nearby.
+- `add_calendar` gives local hour, weekday, day off, public holiday and school vacation. `public_holidays` loads the holidays from [Nager.Date](https://date.nager.at), an open project.
+- **Time matters.** Your records may be in UTC or carry a time zone; counts must be in local clock time. Both functions turn the records into local time, summer time included.
+
+**Missing facts are fine.** Name the facts that some data lack, and the model learns to work with and without them; a missing column or an empty cell is then treated as unknown:
+
+```python
+TripFuelSplit(road=[..., "traffic_vs_usual", "temperature", "rain"], ..., optional=["traffic_vs_usual", ("temperature", "rain")])
+```
 
 ## Check your data first
 
@@ -152,6 +172,20 @@ This writes all tables and `report.html`, one page to read, print or save as PDF
 - **`outliers()` gives suggestions, not confirmed faults.** A car is listed only if it stands out in both halves of its trips.
 - **`missing_facts()`** lists cars whose facts were never recorded; their split is less certain.
 - Open saved models only if you made them yourself.
+
+## Changes
+
+**0.7.0** Please update: `enrich` and `make_pieces` in 0.5.0 to 0.6.0 gave some wrong road and weather facts. Tables made with them should be built again.
+
+- Slopes were mostly noise where the height map has buildings, bridges and cuttings; they are now smoothed over 800 m.
+- An empty rain report was read as dry at stations that do not report rain every hour; it now stays empty.
+- Road facts of a piece were averaged over records, so a place where the car stood still counted for more; they are now averaged over distance.
+- Signals and other marks on short roads between two records were missed, and several between the same two records counted as one.
+- Records without fuel or speed counted as zero; they are now left out, with a warning.
+- Unknown engine speed counted as zero; the engine turns of such a piece now stay empty.
+- One lost record in data with a slow rhythm no longer counts as a gap.
+- Speed limits written as zones, such as "DE:zone:30", are now read.
+- New: `add_traffic`, `us_traffic`, `add_calendar`, `public_holidays`, and `optional` facts.
 
 ## Licence
 

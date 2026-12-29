@@ -1,4 +1,6 @@
 """Turn second-by-second vehicle records into road pieces with driving measures."""
+import warnings
+
 import numpy as np
 import pandas as pd
 
@@ -9,8 +11,8 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0, counts=()
     """One row per road piece from raw records.
 
     points: columns trip, car, time (seconds), speed (km/h), litres_per_hour; optional lat, lon, rpm.
-    Any other column (weather, speed limit, slope, car facts) is averaged over the piece if it is a number. Columns named in `counts`
-    (1 at the record where a signal, stop sign or junction is passed) become a number per km instead.
+    Any other column (weather, speed limit, slope, car facts) is averaged over the km of the piece if it is a number. Columns named in `counts`
+    (how many signals, stop signs or junctions are passed at the record) become a number per km instead.
 
     Driving measures, per km or as a share of time:
       power     energy the car asks for at the wheels (speeding up, rolling, air), kJ per km for a car of `mass_kg`
@@ -30,11 +32,18 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0, counts=()
     if need - set(points.columns):
         raise ValueError(f"missing columns: {sorted(need - set(points.columns))}")
     d = points.sort_values(["trip", "time"], kind="stable").reset_index(drop=True)
+    known = np.isfinite(d.speed.astype(float)) & np.isfinite(d.litres_per_hour.astype(float))
+    if not known.all():                               # never counted as zero: the next record covers the time, up to the limit below
+        warnings.warn(f"{int((~known).sum())} records without speed or fuel are left out")
+        d = d[known].reset_index(drop=True)
+    if "rpm" in d:
+        d["rpm"] = d.rpm.groupby(d.trip).transform(lambda x: x.ffill(limit=5).bfill(limit=5))
     new = d.trip.ne(d.trip.shift())
     dt = d.time.diff().where(~new, 0.0)
     if (dt < 0).any():
         raise ValueError("time must grow within a trip")
-    dt = dt.where(dt <= 10, 0.0)                      # a gap in the record is not driving
+    step = dt.where(~new).groupby(d.trip).transform("median").fillna(0)
+    dt = dt.where(dt <= (2.5 * step).clip(10, 30), 0.0)      # a gap in the record is not driving; one lost record is not a gap
     v = d.speed / 3.6
     accel = (v.diff().where(~new, 0.0) / dt.replace(0, np.nan)).fillna(0).clip(-8, 8)
     km = v * dt / 1000
@@ -49,7 +58,8 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0, counts=()
         "cruise": dt * ((d.speed > 20) & (accel.abs() < 0.15)), "wait_minutes": dt * ~moving / 60})
     if "rpm" in d:
         part["revs"] = d.rpm * dt / 60
-        part["wait_minutes"] = part.wait_minutes.where(d.rpm > 0, 0.0)          # engine off is not waiting with the engine running
+        part["wait_minutes"] = part.wait_minutes.where(~(d.rpm <= 0), 0.0)      # engine off is not waiting with the engine running; unknown is not off
+        part["_no_rpm"] = dt.where(d.rpm.isna(), 0.0)
         part["revs_moving"], part["revs_waiting"] = part.revs.where(moving, 0.0), part.revs.where(~moving, 0.0)
     still = ~moving
     stop = (still & ~(still.shift(fill_value=False) & ~new)).cumsum().where(still)          # one number per stop
@@ -62,8 +72,16 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0, counts=()
     keep = [c for c in d.columns if c not in need | {"lat", "lon", "rpm"} and pd.api.types.is_numeric_dtype(d[c])]
     more = d[["trip", "car"] + keep + [c for c in ("lat", "lon") if c in d]].assign(piece=piece).groupby(key, sort=False)
     out["car"] = more["car"].first()
+    if "rpm" in d:                                    # engine turns stay empty where too little is known, rather than too low
+        out.loc[out.pop("_no_rpm") > 0.05 * out.seconds, ["revs", "revs_moving", "revs_waiting"]] = np.nan
     for c in keep:
-        out[c] = more[c].sum() / out.km if c in counts else more[c].mean()
+        if c in counts:
+            out[c] = more[c].sum() / out.km
+        else:                                         # by km: how long the car stood somewhere must not enter the facts of the road
+            by = [d.trip, piece]
+            out[c] = (d[c] * km).groupby(by, sort=False).sum() / km.where(d[c].notna(), 0.0).groupby(by, sort=False).sum().replace(0, np.nan)
+            low, high = more[c].min(), more[c].max()
+            out[c] = out[c].where(low != high, low)    # one value stays exactly that value
     if {"lat", "lon"} <= set(d.columns):
         size = (place_metres or metres) / 111320
         first, last = more[["lat", "lon"]].first(), more[["lat", "lon"]].last()

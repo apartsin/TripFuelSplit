@@ -65,8 +65,8 @@ def _keep(folder, name, load):
 # ---- roads
 
 def limit_kmh(text):
-    """Speed limit in km/h from the OpenStreetMap text: '50', '35 mph', 'none', 'DE:urban'. None if it cannot be read."""
-    t = str(text or "").split(";")[0].strip().lower()
+    """Speed limit in km/h from the OpenStreetMap text: '50', '35 mph', 'none', 'DE:urban', 'DE:zone:30'. None if it cannot be read."""
+    t = re.sub(r"^(?:[a-z]{2}:)?(?:zone:?)?(?=\d)", "", str(text or "").split(";")[0].strip().lower())
     n = re.match(r"^(\d+(?:\.\d+)?)\s*(mph|km/h|kmh)?$", t)
     if n:
         return float(n[1]) * (1.609344 if n[2] == "mph" else 1.0)
@@ -96,7 +96,7 @@ def load_roads(lat, lon, folder):
     for y, x in sorted(tiles):
         for e in _tile(folder, y, x):
             (ways if e["type"] == "way" else marks)[e["id"]] = e
-    facts, seg, arms, on = [], [], {}, {}
+    facts, seg, arms, on, refs = [], [], {}, {}, []
     for w in ways.values():
         if "geometry" not in w or len(w["nodes"]) < 2:
             continue
@@ -106,6 +106,7 @@ def load_roads(lat, lon, folder):
         way = t.get("oneway", "yes" if kind.startswith("motorway") or t.get("junction") == "roundabout" else "no")
         facts.append((limit_kmh(t.get("maxspeed")), CLASS[kind.replace("_link", "")], float(lanes[0]) if lanes else None,
                       float(way in ("yes", "1", "true", "-1")), float(kind.endswith("_link"))))
+        refs.append(t.get("ref"))
         g = [(p["lat"], p["lon"]) for p in w["geometry"]]
         if way == "-1":
             g.reverse()
@@ -124,7 +125,7 @@ def load_roads(lat, lon, folder):
     for i, uses in on.items():
         for n, _, _ in uses:
             ends.setdefault(n, set()).update(m for m, _, _ in uses)
-    return dict(facts=np.array(facts, float).reshape(-1, 5), seg=np.array(seg, float).reshape(-1, 5), node=np.array(node, float).reshape(-1, 9), joined=ends)
+    return dict(facts=np.array(facts, float).reshape(-1, 5), seg=np.array(seg, float).reshape(-1, 5), node=np.array(node, float).reshape(-1, 9), joined=ends, refs=refs)
 
 
 def match_roads(lat, lon, roads, near=35.0, keep=6):
@@ -205,7 +206,13 @@ def _passed(lat, lon, seconds, way, roads):
     out = np.zeros((len(lat), 5))
     n = roads["node"]
     c = np.cos(np.radians(lat.mean()))
-    n = n[np.isin(n[:, 2], way) & (n[:, 0] > lat.min() - .001) & (n[:, 0] < lat.max() + .001) & (n[:, 1] > lon.min() - .002) & (n[:, 1] < lon.max() + .002)]
+    # short roads that lie wholly between two records: they join the two chosen roads, directly or as a pair
+    ends, skipped = roads["joined"], {}
+    for a, b in set(zip(way[:-1], way[1:])):
+        if a >= 0 and b >= 0 and a != b and b not in ends.get(a, ()):
+            x, y = ends.get(a, set()), ends.get(b, set())
+            skipped[a, b] = (x & y) or {w for w in x if ends.get(w, set()) & y} | {w for w in y if ends.get(w, set()) & x}
+    n = n[np.isin(n[:, 2], list(set(way) | set().union(*skipped.values()))) & (n[:, 0] > lat.min() - .001) & (n[:, 0] < lat.max() + .001) & (n[:, 1] > lon.min() - .002) & (n[:, 1] < lon.max() + .002)]
     if not len(n):
         return out
     p = np.c_[lat * M, lon * M * c]
@@ -220,6 +227,8 @@ def _passed(lat, lon, seconds, way, roads):
     done, passes = {}, []
     for r, near, away in zip(n, seen, d):
         ok = (way[i[near]] == r[2]) | (way[np.minimum(i[near] + 1, len(way) - 1)] == r[2])
+        if skipped:
+            ok |= np.array([r[2] in skipped.get((way[j], way[min(j + 1, len(way) - 1)]), ()) for j in i[near]], bool)
         near, away = near[ok], away[ok]
         o = np.argsort(near)
         near, away = near[o], away[o]
@@ -234,7 +243,7 @@ def _passed(lat, lon, seconds, way, roads):
         last = -np.inf
         for m, k, kinds in sorted(passes, key=lambda z: z[0]):
             if kinds[j] and m - last > one:
-                out[k, j] = 1
+                out[k, j] += 1
                 last = m
     return out
 
@@ -263,17 +272,19 @@ def heights(lat, lon, folder):
     return out
 
 
-def _slope(height, metres, window=200.0):
-    """Slope in percent along the road, from heights smoothed over the window."""
+def _slope(height, metres, window=800.0, steepest=12.0):
+    """Slope in percent along the road, from heights smoothed over the window. The heights are those of the ground: on a bridge or in a
+    cutting they are not those of the road, so anything steeper than `steepest` is left empty."""
     ok = np.isfinite(height)
     if ok.sum() < 2 or metres[-1] < 50:
         return np.full(len(height), np.nan)
     grid = np.arange(0, metres[-1] + 10, 10.0)
     h = np.interp(grid, metres[ok], height[ok])
     k = int(window / 20)
-    wide = np.pad(h, k, mode="edge")
+    wide = np.pad(h, k, mode="reflect", reflect_type="odd")          # the hill goes on beyond both ends of the trip
     h = np.convolve(wide, np.ones(2 * k + 1) / (2 * k + 1), "valid")
-    return np.interp(metres, grid, np.gradient(h, 10.0) * 100)
+    s = np.interp(metres, grid, np.gradient(h, 10.0) * 100)
+    return np.where(np.abs(s) <= steepest, s, np.nan)
 
 
 # ---- weather
@@ -327,8 +338,11 @@ def _hourly(b):
         x = pd.to_numeric(d[c].astype(str).str.split(",").str[i], errors="coerce")
         return (x.where(x != miss) / scale).values
     rain = np.full(len(d), np.nan)
-    if "AA1" in d:                                                  # only totals of one hour; no entry is taken as dry
-        rain = np.where(d.AA1.isna(), 0.0, np.where(g("AA1", 0, 99, 1) == 1, g("AA1", 1, 9999, 10), np.nan))
+    if "AA1" in d:                                                  # only totals of one hour. No entry means dry only where the station sends such totals
+        one = g("AA1", 0, 99, 1) == 1
+        hours = pd.to_datetime(d.DATE).dt.floor("h")
+        sends = hours[one].nunique() >= 0.01 * hours.nunique()
+        rain = np.where(one, g("AA1", 1, 9999, 10), np.where(d.AA1.isna() & sends, 0.0, np.nan))
     t = pd.DataFrame({"temperature": g("TMP", 0, 9999, 10), "wind": g("WND", 3, 9999, 10), "visibility": g("VIS", 0, 999999, 1000), "rain": rain},
                      index=pd.to_datetime(d.DATE).dt.round("h"))
     return t.groupby(level=0).agg({"temperature": "mean", "wind": "mean", "visibility": "min", "rain": "max"})
@@ -342,7 +356,7 @@ def enrich(points, folder="tripfuelsplit_sources", when=None, timezone=None, roa
     points: columns trip, time (seconds), lat, lon. For weather also `when`, a column with date and time in UTC.
     timezone: for example "Europe/Berlin"; adds local hour, weekend and month.
     Adds  slope (percent, uphill positive), speed_limit (km/h), road_class (7 motorway to 0 service road), lanes, oneway, link, road_distance (metres
-          between the position and the chosen road), signals, stop_signs, crossings, bus_stops, junctions (1 at the record where one is passed),
+          between the position and the chosen road), road (its number, such as "A 1"; for add_traffic), signals, stop_signs, crossings, bus_stops, junctions (how many are passed at the record),
           temperature (C), wind (m/s), visibility (km), rain (mm in the hour). What a source does not know stays empty.
     Use `make_pieces(enriched, counts=COUNTS)` next.
     """
@@ -355,7 +369,7 @@ def enrich(points, folder="tripfuelsplit_sources", when=None, timezone=None, roa
     good = d.lat.between(-85, 85) & d.lon.between(-180, 180) & ~((d.lat == 0) & (d.lon == 0))
     new = {c: np.full(len(d), np.nan) for c in (ROAD[1:] + ["road_distance"] if roads else []) + (["slope"] if slope else [])}
     if roads:
-        new.update({c: np.zeros(len(d)) for c in COUNTS})
+        new.update({c: np.zeros(len(d)) for c in COUNTS}, road=np.full(len(d), None, dtype=object))
         net = load_roads(d.lat[good].values, d.lon[good].values, folder)
     if slope:
         h = np.full(len(d), np.nan)
@@ -374,6 +388,7 @@ def enrich(points, folder="tripfuelsplit_sources", when=None, timezone=None, roa
             for j, c in enumerate(["speed_limit", "road_class", "lanes", "oneway", "link"]):
                 new[c][k[hit]] = net["facts"][w[hit], j]
             new["road_distance"][k] = away
+            new["road"][k[hit]] = [net["refs"][i] for i in w[hit]]
             passed = _passed(la, lo, s, w, net)
             for j, c in enumerate(COUNTS):
                 new[c][k] = passed[:, j]

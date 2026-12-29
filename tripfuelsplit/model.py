@@ -43,13 +43,15 @@ class TripFuelSplit:
              while moving, number of stops, and the running number of the piece within the trip. The litres that go with likely traffic
              jams are then shown apart. A piece is marked when it took at least 1.5 times the usual time (and 1.25 times while moving), and the car
              either stopped at two or more places, at least one more than usual, or the piece before or after was as slow. A mark is a sign of a jam, not a proof.
+    optional: groups of road columns that some data have and others do not, such as [("traffic_vs_usual",), ("temperature", "rain")]. A missing
+             column counts as a gap. In training, each group is blanked for `blank` of the trips, so that the model also learns to do without it.
     model:   "trees" (default) or "catboost".
 
     Every car is judged by a model that never saw that car: cars are dealt into `folds` groups, and each group is
     predicted by the model trained on the others. A car that was not in the training data gets the mean of all models.
     """
 
-    def __init__(self, road, driving, car_facts=(), by_car=(), waiting=(), place=None, jams=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0):
+    def __init__(self, road, driving, car_facts=(), by_car=(), waiting=(), place=None, jams=None, trip="trip", car="car", km="km", litres="litres", model="trees", folds=5, seed=0, optional=(), blank=0.2):
         if model not in ("trees", "catboost"):
             raise ValueError("model must be 'trees' or 'catboost'")
         self.road, self.driving, self.place = list(road), list(driving), place
@@ -59,6 +61,11 @@ class TripFuelSplit:
         self.jams = list(jams) if jams else None
         if self.jams and len(self.jams) != 4:
             raise ValueError("jams needs four columns: pace, moving pace, stops, piece number")
+        self.optional, self.blank = [[g] if isinstance(g, str) else list(g) for g in optional], float(blank)
+        if set(sum(self.optional, [])) - set(self.road):
+            raise ValueError("optional may only name road columns")
+        if not 0 <= self.blank < 1:
+            raise ValueError("blank must be at least 0 and below 1")
         named = self.road + self.car_facts + self.driving
         if len(set(named)) < len(named):
             raise ValueError(f"listed in two places, for example as both road and driving: {sorted({c for c in named if named.count(c) > 1})}")
@@ -73,6 +80,7 @@ class TripFuelSplit:
     def _read(self, d):
         cols = [self.trip, self.car, self.km, self.litres, *self.road, *self.car_facts, *self.driving] + ([self.place] if self.place else [])
         cols += [c for c in (getattr(self, "jams", None) or []) if c not in cols]
+        d = d.assign(**{c: np.nan for c in sum(getattr(self, "optional", []), []) if c not in d.columns})
         gone = [c for c in cols if c not in d.columns]
         if gone:
             raise ValueError(f"missing columns: {gone}")
@@ -142,6 +150,10 @@ class TripFuelSplit:
     def _fit_a(self, d, T):
         table = self._place_table(d, T) if self.place else None
         X, w = self._inputs(d, table), d[self.km].to_numpy(float)
+        if getattr(self, "optional", None) and self.blank:
+            rng, (ti, names), at = np.random.default_rng(self.seed), pd.factorize(d[self.trip]), {c: len(self.car_facts) + j for j, c in enumerate(self.road)}
+            for g in self.optional:
+                X[np.ix_((rng.random(len(names)) < self.blank)[ti], [at[c] for c in g])] = np.nan
         if X.shape[1] == len(self.car_facts):
             raise ValueError("give road columns, a place column, or both")
         make = _trees if self.model == "trees" else _catboost
