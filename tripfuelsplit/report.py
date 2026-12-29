@@ -82,26 +82,39 @@ def _range(r, lo, hi):
 
 
 def _trust(check, cars):
-    """(is it usable, what to tell the reader)."""
+    """("good", "same_car" or "bad", what to tell the reader). same_car: the split helps for trips of the same car, but not for comparing cars."""
+    names = {"ours": "expected + driving (A and B)", "base": "expected fuel only (A)"}
+    rival = next((k for k in check.index if k.startswith("average of the same road")), None)
+
+    def weak(c):
+        a = check[c]
+        ours, base = a[names["ours"]], a[names["base"]]
+        out = []
+        if rival is not None and not ours > a[rival]:
+            out.append("the simple average of the same road does as well or better")
+        if not ours > 0:
+            out.append("the split explains nothing on cars it had not seen")
+        if not ours > base:
+            out.append("the driving measures add nothing")
+        return out
     a = check.all_trips
-    ours, base = a["expected + driving (A and B)"], a["expected fuel only (A)"]
-    rival = next((a[k] for k in a.index if k.startswith("average of the same road")), None)
-    text = f"On cars it had not seen, the split explains {_n(max(ours, 0))}% of the fuel differences between trips"
-    bad = []
+    text = f"On cars it had not seen, the split explains {_n(max(a[names['ours']], 0))}% of the fuel differences between trips"
     if rival is not None:
-        text += f"; the average of the same road explains {_n(rival)}%" if rival > 0 else "; the average of the same road explains none"
-        if ours <= rival:
-            bad.append("the simple average of the same road does as well or better")
-    if ours <= 0:
-        bad.append("the split explains nothing on cars it had not seen")
-    if ours <= base:
-        bad.append("the driving measures add nothing")
-    if a["A + shuffled driving (must add about 0)"] - base > 1:
-        bad.append("exchanged driving data should add nothing, but it does")
+        text += f"; the average of the same road explains {_n(a[rival])}%" if a[rival] > 0 else "; the average of the same road explains none"
     text += "."
     if cars < 20:
         text += f" With only {cars} cars this result is uncertain."
-    return not bad, text + (" Do not act on this page: " + "; ".join(bad) + "." if bad else "")
+    every, own = weak("all_trips"), weak("same_car")
+    mixed = a["A + shuffled driving (must add about 0)"] - a[names["base"]] > 1
+    if mixed or (every and own):
+        bad = every + ["exchanged driving data should add nothing, but it does"] * bool(mixed)
+        return "bad", text + " Do not act on this page: " + "; ".join(bad) + "."
+    if every:
+        return "same_car", text + (f" For trips of the same car it explains {_n(check.same_car[names['ours']])}%, and {_n(max(check.same_car[names['base']], 0))}% without the driving measures. "
+                                   "Good for comparing trips of the same car. Do not use it to compare cars; the tables that compare cars are left out.")
+    if own:
+        return "bad", text + " Do not act on this page: for trips of the same car, " + "; ".join(own) + "."
+    return "good", text
 
 
 def _levels(trusted, problems):
@@ -118,7 +131,7 @@ def _levels(trusted, problems):
 STYLE = """@page{size:A4;margin:11mm}*{box-sizing:border-box}
 body{font:12.5px/1.4 "Segoe UI",Helvetica,Arial,sans-serif;color:#1a1a1a;background:#fff;max-width:188mm;margin:0 auto;padding:6px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
 h1{font-size:21px;margin:0}h2{font-size:14px;margin:13px 0 2px}p{margin:2px 0 5px}.sub,.note{color:#555}.note{font-size:11px}
-.main{font-size:16px;line-height:1.35;margin:10px 0 7px}.trust{border-left:4px solid #17375e;background:#f2f5f9;padding:5px 9px;margin:7px 0}.trust.bad{border-color:#b3261e;background:#fdeeed}
+.main{font-size:16px;line-height:1.35;margin:10px 0 7px}.trust{border-left:4px solid #17375e;background:#f2f5f9;padding:5px 9px;margin:7px 0}.trust.bad{border-color:#b3261e;background:#fdeeed}.trust.same_car{border-color:#b26a00;background:#fff6e5}
 svg{display:block;width:100%;max-width:640px}svg text{font-size:12.5px;fill:#1a1a1a}svg .b{font-weight:600}.strip{width:150px;height:13px}
 sub{line-height:0}.wide{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th{font-weight:600;text-align:left;border-bottom:1px solid #999;font-size:11.5px}
 td,th{padding:2px 8px 2px 0;vertical-align:middle}td{border-bottom:1px solid #eee}.n{text-align:right}.gap{padding-left:14px}
@@ -142,7 +155,7 @@ def write_report(model, path, title="Fleet fuel report", data=None, check=None, 
     out = [f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{escape(title)}</title><style>{STYLE}</style></head><body>',
            f'<h1>{escape(title)}</h1><div class="sub">{len(e):,} trips by {cars:,} car{"" if cars == 1 else "s"}, {_n(e.km.sum())} km, {_n(litres)} litres ({_n(100 * litres / e.km.sum(), 1)} per 100 km), {_n(per_trip.co2_kg.sum() / 1000, 1)} tonnes of CO<sub>2</sub>{f", {money(per_trip.cost.sum())} for fuel" if price is not None else ""}. Made with TripFuelSplit on {datetime.date.today():%d %B %Y}.</div>',
            f'<p class="main">The thirstiest tenth of trips used {_n(extra)}% more fuel per km than usual for their car. The largest share of that extra, {_n(shares[most])}%, {LEAD[most]}.</p>',
-           f'<div class="trust{"" if good else " bad"}"><b>Can you trust it?</b> {trust}{_levels(trusted, problems)}</div>',
+           f'<div class="trust{"" if good == "good" else " " + good}"><b>Can you trust it?</b> {trust}{_levels(trusted, problems)}</div>',
            f'<section><h2>Where the extra fuel of the thirstiest trips came from</h2>{_bars(shares)}<p class="note">{int(top.sum()):,} trips, each compared with the usual trip of its own car. A minus means that this part saved fuel.</p></section>']
     over = lambda c: _n(100 * e[c].clip(lower=0).sum() / litres, 1) + "%"
     used = f'driving harder than usual while moving used {over("moving")} of the fuel{"," if jams else " and"} waiting longer than usual {over("waiting")}' + (f' and likely traffic jams {over("jam")}' if jams else "") if wait else f'driving harder than usual used {over("driving")} of the fuel'
@@ -156,32 +169,34 @@ def write_report(model, path, title="Fleet fuel report", data=None, check=None, 
         out.append(f'<tr><td>{_name(r.trip)}</td><td>{_name(r.car)}</td><td class="n">{_n(r.km, 1)}</td><td class="n">{_n(r.used, 1)}</td><td class="n">{_n(r.usual, 1)}</td><td class="gap">{_strip(r, parts, scale)}</td><td>{PARTS[max(parts, key=lambda k: r[k])][0]}</td>' + (f'<td>{trusted[r.trip]}</td>' if trusted is not None else "") + '</tr>')
     out.append("</table></div></section>")
 
-    h = model.habits(data)
-    costly = h[h.low > 0].head(rows)
-    out.append("<section><h2>Cars that are usually driven in a costly way</h2>")
-    if len(costly):
-        lo, hi = min(0, costly.low.min()), costly.high.max()
-        out.append('<div class="wide"><table><tr><th>Car</th><th class="n">Trips</th><th class="n">km</th><th class="n">Fuel added by driving</th>' + ('<th class="n">of this, waiting</th>' if wait else "") + '<th class="n">Likely range</th><th class="gap">Grey line = usual driving</th></tr>')
-        for _, r in costly.iterrows():
-            out.append(f'<tr><td>{_name(r.who)}</td><td class="n">{int(r.trips)}</td><td class="n">{_n(r.km)}</td><td class="n">{_n(r.driving_percent, 1)}%</td>' + (f'<td class="n">{_n(r.waiting_percent, 1)}%</td>' if wait else "") + f'<td class="n">{_n(r.low)} to {_n(r.high)}%</td><td class="gap">{_range(r, lo, hi)}</td></tr>')
-        out.append(f'</table></div><p class="note">{int((h.low > 0).sum())} of the {len(h)} cars with at least 10 trips lie clearly above what is usual on their roads.</p>')
-    else:
-        out.append(f"<p>{f'None of the {len(h)} cars with at least 10 trips lies clearly above what is usual on its roads.' if len(h) else 'No car has the 10 trips needed for this list.'}</p>")
-    out.append("</section>")
+    if good != "same_car":                                         # these two tables compare cars
+        h = model.habits(data)
+        costly = h[h.low > 0].head(rows)
+        out.append("<section><h2>Cars that are usually driven in a costly way</h2>")
+        if len(costly):
+            lo, hi = min(0, costly.low.min()), costly.high.max()
+            out.append('<div class="wide"><table><tr><th>Car</th><th class="n">Trips</th><th class="n">km</th><th class="n">Fuel added by driving</th>' + ('<th class="n">of this, waiting</th>' if wait else "") + '<th class="n">Likely range</th><th class="gap">Grey line = usual driving</th></tr>')
+            for _, r in costly.iterrows():
+                out.append(f'<tr><td>{_name(r.who)}</td><td class="n">{int(r.trips)}</td><td class="n">{_n(r.km)}</td><td class="n">{_n(r.driving_percent, 1)}%</td>' + (f'<td class="n">{_n(r.waiting_percent, 1)}%</td>' if wait else "") + f'<td class="n">{_n(r.low)} to {_n(r.high)}%</td><td class="gap">{_range(r, lo, hi)}</td></tr>')
+            out.append(f'</table></div><p class="note">{int((h.low > 0).sum())} of the {len(h)} cars with at least 10 trips lie clearly above what is usual on their roads.</p>')
+        else:
+            out.append(f"<p>{f'None of the {len(h)} cars with at least 10 trips lies clearly above what is usual on its roads.' if len(h) else 'No car has the 10 trips needed for this list.'}</p>")
+        out.append("</section>")
 
-    top_cars = per_car[per_car.above_usual_litres > 0].head(3)
-    if len(top_cars):
-        out.append('<section><h2>Where the most fuel lies above usual driving</h2><div class="wide"><table><tr><th>Car</th><th class="n">Trips</th><th class="n">km</th><th class="n">Used, l/100 km</th><th class="n">Needed, l/100 km</th><th class="n">Above usual, litres</th>'
-                   + ('<th class="n">of this, waiting</th>' if wait else "") + '<th class="n">CO<sub>2</sub>, kg</th>' + (f'<th class="n">Cost{escape(", " + currency) if currency else ""}</th>' if price is not None else "") + "</tr>")
-        for _, r in top_cars.iterrows():
-            out.append(f'<tr><td>{_name(r.car)}</td><td class="n">{int(r.trips)}</td><td class="n">{_n(r.km)}</td><td class="n">{_n(r.litres_per_100km, 1)}</td><td class="n">{_n(r.needed_per_100km, 1)}</td><td class="n">{_n(r.above_usual_litres, 1)}</td>'
-                       + (f'<td class="n">{_n(r.of_this_waiting, 1)}</td>' if wait else "") + f'<td class="n">{_n(r.above_usual_co2_kg)}</td>' + (f'<td class="n">{_n(r.above_usual_cost)}</td>' if price is not None else "") + "</tr>")
-        out.append(f'</table></div><p class="note">From driving harder {"or waiting longer " if wait else ""}than usual on the same roads{", without likely jams" if jams else ""}. A place to look first, not a forecast of savings.</p></section>')
+        top_cars = per_car[per_car.above_usual_litres > 0].head(3)
+        if len(top_cars):
+            out.append('<section><h2>Where the most fuel lies above usual driving</h2><div class="wide"><table><tr><th>Car</th><th class="n">Trips</th><th class="n">km</th><th class="n">Used, l/100 km</th><th class="n">Needed, l/100 km</th><th class="n">Above usual, litres</th>'
+                       + ('<th class="n">of this, waiting</th>' if wait else "") + '<th class="n">CO<sub>2</sub>, kg</th>' + (f'<th class="n">Cost{escape(", " + currency) if currency else ""}</th>' if price is not None else "") + "</tr>")
+            for _, r in top_cars.iterrows():
+                out.append(f'<tr><td>{_name(r.car)}</td><td class="n">{int(r.trips)}</td><td class="n">{_n(r.km)}</td><td class="n">{_n(r.litres_per_100km, 1)}</td><td class="n">{_n(r.needed_per_100km, 1)}</td><td class="n">{_n(r.above_usual_litres, 1)}</td>'
+                           + (f'<td class="n">{_n(r.of_this_waiting, 1)}</td>' if wait else "") + f'<td class="n">{_n(r.above_usual_co2_kg)}</td>' + (f'<td class="n">{_n(r.above_usual_cost)}</td>' if price is not None else "") + "</tr>")
+            out.append(f'</table></div><p class="note">From driving harder {"or waiting longer " if wait else ""}than usual on the same roads{", without likely jams" if jams else ""}. A place to look first, not a forecast of savings.</p></section>')
 
     odd_trips, odd_cars = model.outliers(data)
     line = lambda f, c: ", ".join(f"{_name(r[c])} ({'+' if r.unexplained_percent > 0 else ''}{_n(r.unexplained_percent)}%)" for _, r in f.head(5).iterrows()) or "none"
     more = lambda f: f", and {len(f) - 5} more in the tables" if len(f) > 5 else ""
-    out.append(f'<div class="two"><section><h2>For a person to look at</h2><p>Much more (+) or less (\u2212) fuel than the split explains.<br><b>Cars:</b> {line(odd_cars, "car")}{more(odd_cars)}.<br><b>Trips:</b> {line(odd_trips, "trip")}{more(odd_trips)}.</p><p class="note">These are suggestions, not confirmed faults.</p></section>'
+    cars_line = "" if good == "same_car" else f'<br><b>Cars:</b> {line(odd_cars, "car")}{more(odd_cars)}.'
+    out.append(f'<div class="two"><section><h2>For a person to look at</h2><p>Much more (+) or less (\u2212) fuel than the split explains.{cars_line}<br><b>Trips:</b> {line(odd_trips, "trip")}{more(odd_trips)}.</p><p class="note">These are suggestions, not confirmed faults.</p></section>'
                '<section><h2>What to do with this</h2><p><b>Needed by the trip:</b> look at route, timing and choice of car.<br>' + ("<b>Waiting:</b> look at timing, route and engines left running.<br>" if wait else "") +
                "<b>Driving:</b> if it repeats over many trips, talk with the driver. The page shows how a trip was driven, not why: " + ("a jam that the rule missed also raises this part." if jams else "a traffic jam also raises this part.") + "</p></section></div></body></html>")
     with open(path, "w", encoding="utf8", newline="\n") as f:

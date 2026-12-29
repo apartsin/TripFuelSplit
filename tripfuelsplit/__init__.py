@@ -6,4 +6,4 @@ from .checks import check_data
 from .facts import enrich
 
 __all__ = ["TripFuelSplit", "make_pieces", "make_demo", "check_data", "enrich"]
-__version__ = "0.5.0"
+__version__ = "0.5.1"

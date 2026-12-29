@@ -197,8 +197,39 @@ def test_report_shares_match_truth(waiting_fleet):
 
 def test_report_warns_when_the_split_is_no_better(fleet, tmp_path):
     c = fleet[-1].check(20)
-    c.loc["average of the same road (simple rival)", "all_trips"] = 99
+    c.loc["average of the same road (simple rival)", ["all_trips", "same_car"]] = 99
     assert "Do not act on this page" in read(fleet[-1].report(tmp_path / "r.html", check=c))
+
+
+def test_report_says_when_only_trips_of_the_same_car_can_be_compared(waiting_fleet, tmp_path):
+    m = waiting_fleet[-1]
+    c = m.check(20)
+    c.loc["expected fuel only (A)", "all_trips"] = c.all_trips["expected + driving (A and B)"] + 2
+    page = read(m.report(tmp_path / "r.html", check=c))
+    assert 'class="trust same_car"' in page and "Do not use it to compare cars" in page and "Do not act on this page" not in page
+    assert "usually driven in a costly way" not in page and "Where the most fuel lies" not in page and "<b>Cars:</b>" not in page and "nan" not in page
+    c.loc["expected fuel only (A)", "same_car"] = c.same_car["expected + driving (A and B)"]              # nothing for trips of the same car either
+    page = read(m.report(tmp_path / "r.html", check=c))
+    assert 'class="trust bad"' in page and "the driving measures add nothing" in page
+    c.loc["expected fuel only (A)", "all_trips"] = 0                                                       # weak only for trips of the same car
+    assert 'class="trust bad"' in read(m.report(tmp_path / "r.html", check=c))
+    c["same_car"] = np.nan                                                                                 # one trip per car: nothing is known about the same car
+    assert 'class="trust bad"' in read(m.report(tmp_path / "r.html", check=c))
+
+
+def test_red_box_when_driving_is_noise(tmp_path):
+    """Driving that has nothing to do with the fuel must never get a milder box than red."""
+    for seed in range(3):
+        d, _ = make_demo(cars=20, trips=20, pieces=8, places=100, seed=seed)
+        r = np.random.default_rng(seed)
+        for c in DRIVING:
+            d[c] = r.normal(0, 1, len(d))
+        m = TripFuelSplit(ROAD, DRIVING, CAR, place="place").fit(d)
+        page = read(m.report(tmp_path / "r.html"))
+        gain = m.check(20).loc["expected + driving (A and B)"] - m.check(20).loc["expected fuel only (A)"]
+        assert max(gain.all_trips, gain.same_car) < 1, gain
+        assert 'class="trust same_car"' not in page
+        assert 'class="trust bad"' in page or max(gain.all_trips, gain.same_car) > 0, gain
 
 
 def test_report_for_few_new_trips(waiting_fleet, tmp_path):

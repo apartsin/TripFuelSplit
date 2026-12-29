@@ -126,7 +126,7 @@ This writes all tables and `report.html`, one page to read, print or save as PDF
 - which cars have the most fuel above usual driving, in litres, CO2 and money;
 - which cars and trips a person should look at;
 - how many trips fit what the model has learned from, and what the data check found;
-- whether to trust the split. If the simple average does as well on your data, the page says not to act on it.
+- whether to trust the split. The box turns red, and says not to act on the page, when the simple average does as well or the driving measures add nothing. It turns amber when the split helps for trips of the same car but not for comparing cars, which is common in small fleets; the tables that compare cars are then left out.
 
 `TripFuelSplit(..., model="catboost")` uses CatBoost in place of the built-in trees; install it with `pip install catboost`.
 
