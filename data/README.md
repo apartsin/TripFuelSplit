@@ -28,7 +28,7 @@ prints how much of the fuel differences the tool explains on cars left out of th
 | `coast`, `cruise` | share of time coasting and at steady speed | records |
 | `wait_minutes`, `stops`, `pace`, `moving_pace` | minutes per km below 5 km/h with the engine running; number of stops of 3 seconds or more; minutes per km; minutes per km above 5 km/h | records |
 | `revs_moving`, `revs_waiting` | engine turns per km while moving and while standing | records |
-| `minutes` | minutes since the start of the trip | records |
+| `minutes` | minutes since the start of the trip. Slow driving raises them, so leave them out of the road facts and use the distance so far, as `reproduce.py` does | records |
 | `slope` | percent, from ground heights smoothed over 800 m; uncertain on bridges and in tunnels | terrain tiles |
 | `speed_limit` | km/h | OpenStreetMap |
 | `road_class` | 0 service road or living street, 1 residential, 2 unclassified, 3 tertiary, 4 secondary, 5 primary, 6 trunk, 7 motorway; averaged over the piece | OpenStreetMap |
