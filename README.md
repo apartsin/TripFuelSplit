@@ -66,7 +66,7 @@ It finds the road of every record and adds
 
 It works wherever these free sources have data. Only map areas, station numbers and years are sent to them, never a position or a trip. The downloads stay in a folder and are used again.
 
-**How good is it?** On 80 trips (536 km) in Ann Arbor, against the published road facts of the extended Vehicle Energy Dataset: the road was found for 99% of the distance; the speed limit was the same on 95% of the distance where both know it; the slope of 500 m pieces agreed closely (correlation 0.99). Of the stops in mid-trip, 76% were within 60 m of a signal or stop sign found by the tool, against 23% of random places on the same trips.
+**How good is it?** On 80 trips (536 km) around Ann Arbor, against the published road facts of the extended Vehicle Energy Dataset: the road was found for 99% of the distance; the speed limit was the same on 95% of the distance where both know it; the slope of 500 m pieces agreed closely (correlation 0.99). Of the stops in mid-trip, 76% were within 60 m of a signal or stop sign found by the tool, against 23% of random places on the same trips. On 20 trips (248 km) around Mönchengladbach, Germany, the road was found for 99.8% of the distance and a speed limit for 89%.
 
 **Limits.** Today's map is used for old trips. OpenStreetMap does not know every speed limit; those stay empty. Slopes on bridges and in tunnels are wrong, since the heights are those of the ground. The hourly station files used here end in August 2025; for later trips the weather columns stay empty.
 

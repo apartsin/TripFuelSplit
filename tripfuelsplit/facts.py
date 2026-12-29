@@ -21,7 +21,7 @@ from sklearn.neighbors import KDTree
 OVERPASS = "https://overpass-api.de/api/interpreter"
 HEIGHTS = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{0}/{1}.hgt.gz"
 STATIONS = "https://www.ncei.noaa.gov/pub/data/noaa/isd-history.csv"
-HOURLY = "https://www.ncei.noaa.gov/data/global-hourly/access/{year}/{station}.csv"
+HOURLY = "https://noaa-global-hourly-pds.s3.amazonaws.com/{year}/{station}.csv"
 CLASS = {"motorway": 7, "trunk": 6, "primary": 5, "secondary": 4, "tertiary": 3, "unclassified": 2, "residential": 1, "living_street": 0, "service": 0}
 LIMIT_WORDS = {"none": 130.0, "walk": 7.0, "urban": 50.0, "rural": 100.0, "motorway": 130.0, "living_street": 7.0}
 COUNTS = ["signals", "stop_signs", "crossings", "bus_stops", "junctions"]
@@ -294,11 +294,12 @@ def weather(lat, lon, first, last, folder, stations=4):
     for d, station in sorted(near)[:12]:
         t = []
         for year in range(first.year, last.year + 1):
-            b = _keep(folder, f"weather/{station}_{year}.csv", lambda: _get(HOURLY.format(year=year, station=station)))
+            b = _keep(folder, f"weather/{station}_{year}.csv", lambda: _station(year, station))
             if b:
                 t.append(_hourly(b))
         if t:
             t = pd.concat(t)
+            t = t[~t.index.duplicated()]                             # a record at 23:50 on 31 December counts for the new year
             out = t if out is None else out.combine_first(t)
             used += 1
         if used == stations:
@@ -308,6 +309,13 @@ def weather(lat, lon, first, last, folder, stations=4):
         warnings.warn("no weather station with hourly records within 80 km for these dates")
         return pd.DataFrame(np.nan, index=hours, columns=WEATHER)
     return out.reindex(hours).interpolate(limit=6, limit_area="inside")
+
+
+def _station(year, station):
+    b = _get(HOURLY.format(year=year, station=station))
+    if b and b"DATE" not in b[:300]:
+        raise ConnectionError("the weather service sent something that is not a station file; its address may have changed")
+    return b
 
 
 def _hourly(b):

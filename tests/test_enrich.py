@@ -101,3 +101,20 @@ def test_command_makes_pieces(folder, tmp_path):
     main(["enrich", str(tmp_path / "r.csv"), "--when", "utc", "--timezone", "Europe/Berlin", "--sources", folder, "--out", str(tmp_path / "p.csv")])
     t = pd.read_csv(tmp_path / "p.csv")
     assert len(t) == 3 and {"slope", "speed_limit", "signals", "temperature", "hour", "power", "place"} <= set(t.columns)
+
+
+def test_a_web_page_is_not_weather(folder, monkeypatch):
+    monkeypatch.setattr(e, "_get", lambda *a, **k: b"<!DOCTYPE html><title>We have moved</title>")
+    with pytest.raises(ConnectionError):
+        e.weather(LAT, LON, "2017-06-01 08:00", "2017-06-01 09:00", folder)
+
+
+def test_weather_over_new_year(folder):
+    head = "DATE,TMP,WND,VIS,AA1\n"
+    row = '{},"+0{}0,1","090,1,N,0050,1","010000,1,N,1",\n'
+    for y, t in ((2016, (("2016-12-31T23:00:00", "03"), ("2016-12-31T23:50:00", "04"))), (2017, (("2017-01-01T00:00:00", "05"), ("2017-01-01T01:00:00", "06")))):
+        for station in ("11111199999", "22222299999"):
+            with open(f"{folder}/weather/{station}_{y}.csv", "w") as f:
+                f.write(head + "".join(row.format(*r) for r in t))
+    w = e.weather(LAT, LON, "2016-12-31 23:00", "2017-01-01 01:00", folder)
+    assert w.temperature.tolist() == [3, 4, 6]
