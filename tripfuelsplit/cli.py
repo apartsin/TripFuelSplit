@@ -1,4 +1,4 @@
-"""Command line: tripfuelsplit demo | tripfuelsplit checkdata DATA.csv | tripfuelsplit report DATA.csv --config CONFIG.json --out FOLDER"""
+"""Command line: tripfuelsplit demo | tripfuelsplit enrich RECORDS.csv --when UTC_TIME --out PIECES.csv | tripfuelsplit checkdata DATA.csv | tripfuelsplit report DATA.csv --config CONFIG.json --out FOLDER"""
 import argparse
 import json
 import os
@@ -7,7 +7,9 @@ import pandas as pd
 
 from .checks import check_data
 from .demo import CAR, DRIVING, JAMS, ROAD, WAIT, make_demo
+from .facts import COUNTS, enrich
 from .model import TripFuelSplit
+from .pieces import make_pieces
 
 
 def report(data, config, out, title="Fleet fuel report", price=None, currency="", fuel="petrol", dates={}):
@@ -50,6 +52,10 @@ def main(argv=None):
     c.add_argument("data"), c.add_argument("--out", help="also write the list to this CSV file")
     for q in (r, c):
         q.add_argument("--when", help="column with local date and time"), q.add_argument("--weather", help="column with the temperature from a weather service"), q.add_argument("--thermometer", help="column with the car's own outside temperature")
+    n = s.add_parser("enrich", help="add road, slope and weather facts to raw records and cut them into road pieces")
+    n.add_argument("data"), n.add_argument("--out", required=True, help="CSV file for the road pieces"), n.add_argument("--when", help="column with UTC date and time; without it no weather is added")
+    n.add_argument("--timezone", help="for example Europe/Berlin; adds local hour, weekend and month"), n.add_argument("--metres", type=float, default=500), n.add_argument("--sources", default="tripfuelsplit_sources", help="folder that keeps the downloaded maps, heights and weather")
+    n.add_argument("--records", help="also write the enriched records to this CSV file")
     a = p.parse_args(argv)
     dates = {k: getattr(a, k) for k in ("when", "weather", "thermometer") if getattr(a, k, None)}
     if a.cmd == "demo":
@@ -59,6 +65,13 @@ def main(argv=None):
         _show(t)
         if a.out:
             t.to_csv(a.out, index=False)
+    elif a.cmd == "enrich":
+        d = enrich(pd.read_csv(a.data), a.sources, a.when, a.timezone, weather_facts=bool(a.when))
+        if a.records:
+            d.to_csv(a.records, index=False)
+        t = make_pieces(d, a.metres, counts=COUNTS)
+        t.to_csv(a.out, index=False)
+        print(f"{len(t)} road pieces of {t.trip.nunique()} trips in {a.out}. Road found for {100 * d.road_distance.notna().mean():.0f}% of the records, speed limit for {100 * d.speed_limit.notna().mean():.0f}%.")
     else:
         with open(a.config, encoding="utf8") as f:
             report(pd.read_csv(a.data), json.load(f), a.out, a.title, a.price, a.currency, a.fuel, dates)

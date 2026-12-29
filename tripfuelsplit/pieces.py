@@ -5,11 +5,12 @@ import pandas as pd
 DRIVING = ["power", "braking", "launch", "speed_sq", "coast", "cruise", "wait_minutes"]
 
 
-def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
+def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0, counts=()):
     """One row per road piece from raw records.
 
     points: columns trip, car, time (seconds), speed (km/h), litres_per_hour; optional lat, lon, rpm.
-    Any other column (weather, speed limit, slope, car facts) is averaged over the piece if it is a number.
+    Any other column (weather, speed limit, slope, car facts) is averaged over the piece if it is a number. Columns named in `counts`
+    (1 at the record where a signal, stop sign or junction is passed) become a number per km instead.
 
     Driving measures, per km or as a share of time:
       power     energy the car asks for at the wheels (speeding up, rolling, air), kJ per km for a car of `mass_kg`
@@ -62,7 +63,7 @@ def make_pieces(points, metres=500, place_metres=None, mass_kg=1500.0):
     more = d[["trip", "car"] + keep + [c for c in ("lat", "lon") if c in d]].assign(piece=piece).groupby(key, sort=False)
     out["car"] = more["car"].first()
     for c in keep:
-        out[c] = more[c].mean()
+        out[c] = more[c].sum() / out.km if c in counts else more[c].mean()
     if {"lat", "lon"} <= set(d.columns):
         size = (place_metres or metres) / 111320
         first, last = more[["lat", "lon"]].first(), more[["lat", "lon"]].last()

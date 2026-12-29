@@ -39,6 +39,39 @@ One row per road piece (about 500 m works well):
 
 No table yet? `make_pieces` builds one from second-by-second records (trip, car, time, speed, fuel rate, and optionally position and engine speed) and computes the driving columns and the four columns for jams.
 
+## Add road, slope and weather facts
+
+You need only the car's own records: `trip`, `car`, `time` (seconds), `speed` (km/h), `litres_per_hour`, `lat`, `lon`, and a column with the date and time in UTC.
+
+```
+tripfuelsplit enrich records.csv --when utc --timezone Europe/Berlin --out pieces.csv
+```
+
+or in Python:
+
+```python
+from tripfuelsplit import enrich, make_pieces
+from tripfuelsplit.facts import COUNTS
+
+d = enrich(records, when="utc", timezone="Europe/Berlin")
+pieces = make_pieces(d, counts=COUNTS)
+```
+
+It finds the road of every record and adds
+
+- from OpenStreetMap: speed limit, road class, lanes, one-way, link road, and the signals, stop signs, crossings, bus stops and junctions per km;
+- from height maps: slope;
+- from the nearest weather stations: temperature, wind, visibility and rain;
+- local hour, weekend and month.
+
+It works wherever these free sources have data. Only map areas, station numbers and years are sent to them, never a position or a trip. The downloads stay in a folder and are used again.
+
+**How good is it?** On 80 trips (536 km) in Ann Arbor, against the published road facts of the extended Vehicle Energy Dataset: the road was found for 99% of the distance; the speed limit was the same on 95% of the distance where both know it; the slope of 500 m pieces agreed closely (correlation 0.99). Of the stops in mid-trip, 76% were within 60 m of a signal or stop sign found by the tool, against 23% of random places on the same trips.
+
+**Limits.** Today's map is used for old trips. OpenStreetMap does not know every speed limit; those stay empty. Slopes on bridges and in tunnels are wrong, since the heights are those of the ground. The hourly station files used here end in August 2025; for later trips the weather columns stay empty.
+
+**Credit the sources** when you share a table made this way: "© OpenStreetMap contributors" (a shared database made from it must use the same licence, ODbL), the terrain tiles on AWS with [their sources](https://github.com/tilezen/joerd/blob/master/docs/attribution.md), and NOAA for the weather.
+
 ## Check your data first
 
 ```
